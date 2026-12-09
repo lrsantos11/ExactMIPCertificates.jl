@@ -628,11 +628,14 @@ function _oracle_solve_lp!(
     now_ns > deadline_ns &&
       error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
     rem_s = max(1.0, Float64(deadline_ns - now_ns) / 1e9)
-    try
-      prev_tl = time_limit_sec(m)
-      eff_tl = (prev_tl !== nothing && isfinite(prev_tl) && prev_tl > 0.0) ? min(prev_tl, rem_s) : rem_s
-      set_time_limit_sec(m, eff_tl)
-    catch
+    if rem_s <= 15.0 || stats.num_lp_solves == 0
+      try
+        prev_tl = time_limit_sec(m)
+        if prev_tl === nothing || !isfinite(prev_tl) || prev_tl <= 0.0 || rem_s + 0.5 < prev_tl
+          set_time_limit_sec(m, rem_s)
+        end
+      catch
+      end
     end
   end
   stats.num_lp_solves += 1
@@ -1068,15 +1071,18 @@ function _reliability_branch_select!(
     return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   end
 
-  # Zero-overhead phase on small/fast trees (`<= 100` nodes): never spend extra LP solves on probes,
-  # and keep deterministic most-fractional ordering until enough free DFS pseudocosts accumulate.
-  do_probes = stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10
+  # Zero-overhead phase on small/fast trees (`<= 100` nodes): allow at most a 2-candidate root probe
+  # (`depth == 0`) when the root has few fractional integer variables (`<= 15`), and otherwise spend
+  # 0 extra probe LPs, switching from most-fractional to free DFS pseudocosts only once at least half
+  # of the node's fractional candidates have actual down+up observations.
+  root_micro_probe = depth == 0 && length(cands) <= 15 && length(em.c) <= 100
+  do_probes = root_micro_probe || (stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10)
   if !do_probes
     n_obs = count(c -> begin
       pc = get(pseudocosts, c[1], nothing)
       pc !== nothing && pc.down_cnt > 0 && pc.up_cnt > 0
     end, cands)
-    if n_obs < 3
+    if n_obs < 3 || 2 * n_obs < length(cands)
       return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
     end
   end
@@ -2970,7 +2976,8 @@ function _vorc_generate_root_cuts_core!(
         end
         mean_nnz = act_cnt > 0 ? (act_nnz / act_cnt) : 0.0
         noise_tol = 1e-5 * max(1.0, abs(initial_lp_obj))
-        if imp <= noise_tol || (mean_nnz > 40.0 && init_gap > 1e-6 && imp < 0.05 * init_gap)
+        is_dense_batch = mean_nnz >= 12.0 && mean_nnz > 0.25 * length(em.c)
+        if imp <= noise_tol || (is_dense_batch && init_gap > 1e-6 && imp < 0.12 * init_gap)
           fill!(keep, false)
         end
       end
