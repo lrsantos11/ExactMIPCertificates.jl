@@ -1,3 +1,122 @@
+# Mock MOI optimizer replicating cuOpt.Optimizer's exact basis-free first-order contract:
+# - throws MOI.UnsupportedAttribute on VariableBasisStatus, ConstraintBasisStatus, ConstraintPrimal
+# - injects deterministic ~1e-7 PDLP-like primal/dual perturbation and interior 1e-11 dual noise
+mutable struct _BasisFreePDLPMock <: MathOptInterface.AbstractOptimizer
+  inner::HiGHS.Optimizer
+  noise::Float64
+end
+_BasisFreePDLPMock(; noise::Float64 = 1e-7) = _BasisFreePDLPMock(HiGHS.Optimizer(), noise)
+
+MathOptInterface.is_empty(m::_BasisFreePDLPMock) = MathOptInterface.is_empty(m.inner)
+MathOptInterface.empty!(m::_BasisFreePDLPMock) = MathOptInterface.empty!(m.inner)
+MathOptInterface.supports_incremental_interface(::_BasisFreePDLPMock) = true
+MathOptInterface.copy_to(m::_BasisFreePDLPMock, src::MathOptInterface.ModelLike) =
+  MathOptInterface.Utilities.default_copy_to(m, src)
+MathOptInterface.optimize!(m::_BasisFreePDLPMock) = MathOptInterface.optimize!(m.inner)
+MathOptInterface.add_variable(m::_BasisFreePDLPMock) = MathOptInterface.add_variable(m.inner)
+MathOptInterface.add_variables(m::_BasisFreePDLPMock, n::Int) =
+  MathOptInterface.add_variables(m.inner, n)
+MathOptInterface.is_valid(m::_BasisFreePDLPMock, idx::MathOptInterface.Index) =
+  MathOptInterface.is_valid(m.inner, idx)
+MathOptInterface.delete(m::_BasisFreePDLPMock, idx::MathOptInterface.Index) =
+  MathOptInterface.delete(m.inner, idx)
+MathOptInterface.supports_constraint(
+  m::_BasisFreePDLPMock,
+  ::Type{F},
+  ::Type{S},
+) where {F <: MathOptInterface.AbstractFunction, S <: MathOptInterface.AbstractSet} =
+  MathOptInterface.supports_constraint(m.inner, F, S)
+MathOptInterface.add_constraint(
+  m::_BasisFreePDLPMock,
+  f::MathOptInterface.AbstractFunction,
+  s::MathOptInterface.AbstractSet,
+) = MathOptInterface.add_constraint(m.inner, f, s)
+MathOptInterface.supports(
+  m::_BasisFreePDLPMock,
+  attr::Union{MathOptInterface.AbstractModelAttribute, MathOptInterface.AbstractOptimizerAttribute},
+) = MathOptInterface.supports(m.inner, attr)
+MathOptInterface.supports(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractVariableAttribute,
+  ::Type{MathOptInterface.VariableIndex},
+) = MathOptInterface.supports(m.inner, attr, MathOptInterface.VariableIndex)
+MathOptInterface.supports(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractConstraintAttribute,
+  ::Type{C},
+) where {C <: MathOptInterface.ConstraintIndex} = MathOptInterface.supports(m.inner, attr, C)
+MathOptInterface.set(
+  m::_BasisFreePDLPMock,
+  attr::Union{MathOptInterface.AbstractModelAttribute, MathOptInterface.AbstractOptimizerAttribute},
+  val,
+) = MathOptInterface.set(m.inner, attr, val)
+MathOptInterface.set(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractVariableAttribute,
+  v::MathOptInterface.VariableIndex,
+  val,
+) = MathOptInterface.set(m.inner, attr, v, val)
+MathOptInterface.set(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractConstraintAttribute,
+  c::MathOptInterface.ConstraintIndex,
+  val,
+) = MathOptInterface.set(m.inner, attr, c, val)
+MathOptInterface.set(
+  m::_BasisFreePDLPMock,
+  ::MathOptInterface.ConstraintSet,
+  c::MathOptInterface.ConstraintIndex{F, S},
+  s::S,
+) where {F, S} = MathOptInterface.set(m.inner, MathOptInterface.ConstraintSet(), c, s)
+MathOptInterface.get(
+  m::_BasisFreePDLPMock,
+  attr::Union{MathOptInterface.AbstractModelAttribute, MathOptInterface.AbstractOptimizerAttribute},
+) = MathOptInterface.get(m.inner, attr)
+MathOptInterface.get(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractVariableAttribute,
+  v::MathOptInterface.VariableIndex,
+) = MathOptInterface.get(m.inner, attr, v)
+MathOptInterface.get(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.AbstractConstraintAttribute,
+  c::MathOptInterface.ConstraintIndex,
+) = MathOptInterface.get(m.inner, attr, c)
+
+MathOptInterface.get(
+  ::_BasisFreePDLPMock,
+  attr::MathOptInterface.VariableBasisStatus,
+  ::MathOptInterface.VariableIndex,
+) = throw(MathOptInterface.UnsupportedAttribute(attr))
+MathOptInterface.get(
+  ::_BasisFreePDLPMock,
+  attr::MathOptInterface.ConstraintBasisStatus,
+  ::MathOptInterface.ConstraintIndex,
+) = throw(MathOptInterface.UnsupportedAttribute(attr))
+MathOptInterface.get(
+  ::_BasisFreePDLPMock,
+  attr::MathOptInterface.ConstraintPrimal,
+  ::MathOptInterface.ConstraintIndex,
+) = throw(MathOptInterface.UnsupportedAttribute(attr))
+
+function MathOptInterface.get(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.VariablePrimal,
+  v::MathOptInterface.VariableIndex,
+)
+  val = MathOptInterface.get(m.inner, attr, v)
+  return val + m.noise * (isodd(v.value) ? 1.0 : -0.7)
+end
+function MathOptInterface.get(
+  m::_BasisFreePDLPMock,
+  attr::MathOptInterface.ConstraintDual,
+  c::MathOptInterface.ConstraintIndex,
+)
+  d = MathOptInterface.get(m.inner, attr, c)
+  abs(d) == 0.0 && return 1e-11 * (isodd(c.value) ? 1.0 : -1.0)
+  return d * (1.0 + m.noise * (isodd(c.value) ? 0.5 : -0.5))
+end
+
 @testset "Stefan Szeider (CP 2026) VORC Black-Box VIPR Synthesis" begin
   @testset "Continued-fraction bounded-denominator rationalization" begin
     @test continued_fraction_rational(0.0, 1_000_000) == 0 // 1
@@ -318,5 +437,117 @@ ENDATA
       @test length(res_z.builder.derivations) == 1
       @test res_z.verification !== nothing && res_z.verification.is_valid
     end
+  end
+
+  @testset "Basis-Free / GPU First-Order Oracle Compatibility (cuOpt MOI Contract)" begin
+    gpu_mock_opt = () -> _BasisFreePDLPMock(; noise = 1e-7)
+
+    # 1. Basis-free rationalize_primal on non-dyadic continuous + free variable MIP (y = 2/3, w = 8/3)
+    jm_rat = GenericModel{ExactRational}()
+    @variable(jm_rat, 0 <= z_r <= 2, Int)
+    @variable(jm_rat, y_r >= 0)
+    @variable(jm_rat, w_r)
+    @constraint(jm_rat, 2 * z_r + 3 * y_r >= 4)
+    @constraint(jm_rat, w_r - y_r == 2)
+    @objective(jm_rat, Min, 3 * z_r + 7 * y_r)
+    em_rat = ExactModel(jm_rat; name = "BasisFreeRat")
+
+    # Fix z_r = 1 => continuous LP optimum is non-dyadic y_r = 2/3, w_r = 8/3
+    rep_bf = rationalize_primal(
+      em_rat,
+      ExactRational[1 // 1, 666_667 // 1_000_000, 2_666_667 // 1_000_000];
+      lp_optimizer = gpu_mock_opt,
+    )
+    @test rep_bf.audit.is_exact_feasible
+    @test rep_bf.x_exact == ExactRational[1 // 1, 2 // 3, 8 // 3]
+
+    # 2. Basis-free Construction A (2-line CG cut) on pure-integer Szeider running example
+    jm_cg_bf = GenericModel{ExactRational}()
+    @variable(jm_cg_bf, x_bf[1:2], Bin)
+    @constraint(jm_cg_bf, 3 * x_bf[1] + 2 * x_bf[2] >= 4)
+    @objective(jm_cg_bf, Min, 2 * x_bf[1] + 3 * x_bf[2])
+    em_cg_bf = ExactModel(jm_cg_bf; name = "BasisFreeCG")
+    res_cg_bf = synthesize_vipr(
+      em_cg_bf;
+      lp_optimizer = gpu_mock_opt,
+      mip_optimizer = gpu_mock_opt,
+      cut_rounds = 3,
+      cut_mode = :cg,
+      verify = true,
+    )
+    @test res_cg_bf.status == :optimal_certified
+    @test res_cg_bf.obj_exact == 5 // 1
+    @test res_cg_bf.stats.num_cg_cuts >= 1
+    @test res_cg_bf.stats.num_bnb_nodes == 1
+    @test res_cg_bf.verification.is_valid
+
+    # 3. Basis-free Construction B (5-line GMI cut) + continuous witness on mixed-integer MIP
+    jm_gmi_bf = GenericModel{ExactRational}()
+    @variable(jm_gmi_bf, 0 <= z_g <= 2, Int)
+    @variable(jm_gmi_bf, y_g >= 0)
+    @variable(jm_gmi_bf, w_g)
+    @constraint(jm_gmi_bf, 2 * z_g + 5 * y_g >= 3)
+    @constraint(jm_gmi_bf, w_g - y_g == 1)
+    @objective(jm_gmi_bf, Min, 2 * z_g + 10 * y_g)
+    em_gmi_bf = ExactModel(jm_gmi_bf; name = "BasisFreeGMI")
+    res_gmi_bf = synthesize_vipr(
+      em_gmi_bf;
+      lp_optimizer = gpu_mock_opt,
+      mip_optimizer = gpu_mock_opt,
+      cut_rounds = 2,
+      cut_mode = :gmi,
+      verify = true,
+    )
+    @test res_gmi_bf.status == :optimal_certified
+    @test res_gmi_bf.obj_exact == 4 // 1
+    @test res_gmi_bf.stats.num_gmi_cuts >= 1
+    @test res_gmi_bf.stats.num_bnb_nodes == 1
+    @test res_gmi_bf.verification.is_valid
+
+    # 4. Basis-free multi-node B&B (:bestfs + strong branching + propagation) and infeasibility proof
+    res_mip_bf = synthesize_vipr(
+      em_rat;
+      lp_optimizer = gpu_mock_opt,
+      mip_optimizer = gpu_mock_opt,
+      search = :bestfs,
+      strong_branching = true,
+      propagate = true,
+      verify = true,
+    )
+    @test res_mip_bf.status == :optimal_certified
+    @test res_mip_bf.obj_exact == 6 // 1
+    @test res_mip_bf.verification.is_valid
+
+    jm_inf_bf = GenericModel{ExactRational}()
+    @variable(jm_inf_bf, x_ibf[1:2], Bin)
+    @constraint(jm_inf_bf, 2 * x_ibf[1] + 2 * x_ibf[2] == 3)
+    @objective(jm_inf_bf, Min, x_ibf[1] + x_ibf[2])
+    em_inf_bf = ExactModel(jm_inf_bf; name = "BasisFreeInfeas")
+    res_inf_bf = synthesize_vipr(
+      em_inf_bf;
+      lp_optimizer = gpu_mock_opt,
+      mip_optimizer = gpu_mock_opt,
+      cut_rounds = 2,
+      verify = true,
+    )
+    @test res_inf_bf.status == :infeasible_certified
+    @test res_inf_bf.verification.is_valid
+
+    # 5. Basis-free zero-objective feasibility MIP with active_cuts_only = true
+    jm_z_bf = GenericModel{ExactRational}()
+    @variable(jm_z_bf, x_zbf[1:2], Bin)
+    @constraint(jm_z_bf, 2 * x_zbf[1] + 2 * x_zbf[2] >= 3)
+    @objective(jm_z_bf, Min, zero(ExactRational))
+    em_z_bf = ExactModel(jm_z_bf; name = "BasisFreeZeroObj")
+    res_zero_bf = synthesize_vipr(
+      em_z_bf;
+      lp_optimizer = gpu_mock_opt,
+      mip_optimizer = gpu_mock_opt,
+      cut_rounds = 3,
+      active_cuts_only = true,
+      verify = true,
+    )
+    @test res_zero_bf.status == :optimal_certified
+    @test res_zero_bf.verification.is_valid
   end
 end

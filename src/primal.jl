@@ -305,104 +305,272 @@ function rationalize_primal(
 
   optimize!(lp)
   term = termination_status(lp)
-  if term != MOI.OPTIMAL && term != MOI.LOCALLY_SOLVED
+  has_lp_sol =
+    has_values(lp) || (
+      try
+        MOI.get(lp, MOI.ResultCount()) >= 1
+      catch
+        false
+      end
+    )
+  if term != MOI.OPTIMAL &&
+     term != MOI.LOCALLY_SOLVED &&
+     !(
+       has_lp_sol && term in (
+         MOI.ALMOST_OPTIMAL,
+         MOI.ALMOST_LOCALLY_SOLVED,
+         MOI.ITERATION_LIMIT,
+         MOI.OTHER_LIMIT,
+       )
+     )
     rep_fail = audit_primal(em, x_star; tol = tol_q)
     return RationalizeReport(x_star, rep_fail, :continuous_lp_infeasible, 0)
   end
 
-  # Extract basis statuses and assemble exact rational system B * w_B = b_B, with up to 6
-  # warm-started degeneracy-repair pivots if an exact basic variable/slack sits at -eps within FeasibilityTol
+  function _row_activity_float(p_row::Int, w_f::Vector{Float64})
+    acc = 0.0
+    for nz_p in nzrange(ACT, p_row)
+      acc += Float64(ACT.nzval[nz_p]) * w_f[ACT.rowval[nz_p]]
+    end
+    return acc
+  end
+
+  # Extract basis statuses (or reconstruct active tight face for basis-free / GPU solvers like cuOpt)
+  # and assemble exact rational system B * w_B = b_B in FLINT, with up to 6 warm-started
+  # degeneracy-repair pivots if an exact basic variable/slack sits at -eps within FeasibilityTol
   function _extract_exact_basis_vertex()
     w_ex = zeros(ExactRational, nC)
     b_vars = Int[]
-    b_ok = true
+    w_f = try
+      Float64[value(w[q]) for q = 1:nC]
+    catch
+      return (false, w_ex, b_vars)
+    end
+    all(isfinite, w_f) || return (false, w_ex, b_vars)
+
+    basis_supported = true
+    vst_vec = Vector{MOI.BasisStatusCode}(undef, nC)
+    cst_vec = Vector{MOI.BasisStatusCode}(undef, mC)
     try
       for q = 1:nC
-        j = em.cont_vars[q]
-        vst = MOI.get(lp, MOI.VariableBasisStatus(), w[q])
-        if vst == MOI.BASIC
-          push!(b_vars, q)
-        elseif vst == MOI.NONBASIC_AT_LOWER
-          w_ex[q] = isfinite(em.lvar[j]) ? em.lvar[j] : zero(ExactRational)
-        elseif vst == MOI.NONBASIC_AT_UPPER
-          w_ex[q] = isfinite(em.uvar[j]) ? em.uvar[j] : zero(ExactRational)
-        elseif vst == MOI.NONBASIC
-          if isfinite(em.lvar[j]) && em.lvar[j] == em.uvar[j]
-            w_ex[q] = em.lvar[j]
-          elseif isfinite(em.lvar[j]) && isfinite(em.uvar[j])
-            vq = value(w[q])
-            dl = abs(vq - Float64(em.lvar[j]))
-            du = abs(vq - Float64(em.uvar[j]))
-            w_ex[q] = dl <= du ? em.lvar[j] : em.uvar[j]
-          elseif isfinite(em.lvar[j])
-            w_ex[q] = em.lvar[j]
-          elseif isfinite(em.uvar[j])
-            w_ex[q] = em.uvar[j]
+        vst_vec[q] = MOI.get(lp, MOI.VariableBasisStatus(), w[q])
+      end
+      for p_row = 1:mC
+        cst_vec[p_row] = MOI.get(lp, MOI.ConstraintBasisStatus(), con_refs[p_row])
+      end
+    catch
+      basis_supported = false
+    end
+
+    if basis_supported
+      b_ok = true
+      try
+        for q = 1:nC
+          j = em.cont_vars[q]
+          vst = vst_vec[q]
+          if vst == MOI.BASIC
+            push!(b_vars, q)
+          elseif vst == MOI.NONBASIC_AT_LOWER
+            w_ex[q] = isfinite(em.lvar[j]) ? em.lvar[j] : zero(ExactRational)
+          elseif vst == MOI.NONBASIC_AT_UPPER
+            w_ex[q] = isfinite(em.uvar[j]) ? em.uvar[j] : zero(ExactRational)
+          elseif vst == MOI.NONBASIC
+            if isfinite(em.lvar[j]) && em.lvar[j] == em.uvar[j]
+              w_ex[q] = em.lvar[j]
+            elseif isfinite(em.lvar[j]) && isfinite(em.uvar[j])
+              vq = w_f[q]
+              dl = abs(vq - Float64(em.lvar[j]))
+              du = abs(vq - Float64(em.uvar[j]))
+              w_ex[q] = dl <= du ? em.lvar[j] : em.uvar[j]
+            elseif isfinite(em.lvar[j])
+              w_ex[q] = em.lvar[j]
+            elseif isfinite(em.uvar[j])
+              w_ex[q] = em.uvar[j]
+            else
+              w_ex[q] = zero(ExactRational)
+            end
           else
-            w_ex[q] = zero(ExactRational)
+            # SUPER_BASIC
+            w_ex[q] = continued_fraction_rational(w_f[q], 1_000_000_000)
           end
+        end
+
+        t_rows = Int[]
+        t_rhs = ExactRational[]
+        for p_row = 1:mC
+          cst = cst_vec[p_row]
+          if cst != MOI.BASIC
+            push!(t_rows, p_row)
+            kind = con_kinds[p_row]
+            if kind == :eq || kind == :ge
+              push!(t_rhs, rhs_lo[p_row])
+            elseif kind == :le
+              push!(t_rhs, rhs_hi[p_row])
+            else
+              if cst == MOI.NONBASIC_AT_LOWER
+                push!(t_rhs, rhs_lo[p_row])
+              elseif cst == MOI.NONBASIC_AT_UPPER
+                push!(t_rhs, rhs_hi[p_row])
+              else
+                val_f = _row_activity_float(p_row, w_f)
+                d_lo = abs(val_f - Float64(rhs_lo[p_row]))
+                d_hi = abs(val_f - Float64(rhs_hi[p_row]))
+                push!(t_rhs, d_lo <= d_hi ? rhs_lo[p_row] : rhs_hi[p_row])
+              end
+            end
+          end
+        end
+
+        k = length(b_vars)
+        if k > 0
+          w_nb = copy(w_ex)
+          for q in b_vars
+            w_nb[q] = zero(ExactRational)
+          end
+          nonbasic_contrib = AC[t_rows, :] * w_nb
+          rhs_B = t_rhs .- nonbasic_contrib
+          B_mat = AC[t_rows, b_vars]
+          w_B = if k == length(t_rows)
+            try
+              solve_exact_linear_system(B_mat, rhs_B)
+            catch
+              ok_r, sol_r = solve_exact_rectangular_system(B_mat, rhs_B)
+              ok_r || error("Singular rectangular basis fallback failed")
+              sol_r
+            end
+          else
+            ok_r, sol_r = solve_exact_rectangular_system(B_mat, rhs_B)
+            ok_r || error("Rectangular basis system inconsistent")
+            sol_r
+          end
+          for (idx, q) in enumerate(b_vars)
+            w_ex[q] = w_B[idx]
+          end
+        end
+      catch
+        b_ok = false
+      end
+      return (b_ok, w_ex, b_vars)
+    end
+
+    # Basis-free active-set FLINT projection for first-order / barrier / GPU solvers (e.g. cuOpt)
+    best_ok = false
+    best_viol = POS_INF
+    best_w = copy(w_ex)
+    best_bvars = Int[]
+
+    for tol_af in (1e-7, 1e-5, 1e-4)
+      w_cur = zeros(ExactRational, nC)
+      bv_cur = Int[]
+      for q = 1:nC
+        j = em.cont_vars[q]
+        lo_j, hi_j = em.lvar[j], em.uvar[j]
+        vq = w_f[q]
+        dl = isfinite(lo_j) ? abs(vq - Float64(lo_j)) / (1.0 + abs(Float64(lo_j))) : Inf
+        du = isfinite(hi_j) ? abs(vq - Float64(hi_j)) / (1.0 + abs(Float64(hi_j))) : Inf
+        if isfinite(lo_j) && lo_j == hi_j
+          w_cur[q] = lo_j
+        elseif dl <= tol_af && dl <= du
+          w_cur[q] = lo_j
+        elseif du <= tol_af
+          w_cur[q] = hi_j
         else
-          # SUPER_BASIC
-          w_ex[q] = continued_fraction_rational(value(w[q]), 1_000_000_000)
+          push!(bv_cur, q)
         end
       end
 
       t_rows = Int[]
       t_rhs = ExactRational[]
       for p_row = 1:mC
-        cst = MOI.get(lp, MOI.ConstraintBasisStatus(), con_refs[p_row])
-        if cst != MOI.BASIC
+        kind = con_kinds[p_row]
+        if kind == :eq
           push!(t_rows, p_row)
-          kind = con_kinds[p_row]
-          if kind == :eq || kind == :ge
-            push!(t_rhs, rhs_lo[p_row])
-          elseif kind == :le
-            push!(t_rhs, rhs_hi[p_row])
-          else
-            if cst == MOI.NONBASIC_AT_LOWER
+          push!(t_rhs, rhs_lo[p_row])
+        else
+          act_f = _row_activity_float(p_row, w_f)
+          if kind == :ge
+            rf = Float64(rhs_lo[p_row])
+            if abs(act_f - rf) <= tol_af * (1.0 + abs(rf))
+              push!(t_rows, p_row)
               push!(t_rhs, rhs_lo[p_row])
-            elseif cst == MOI.NONBASIC_AT_UPPER
+            end
+          elseif kind == :le
+            rf = Float64(rhs_hi[p_row])
+            if abs(act_f - rf) <= tol_af * (1.0 + abs(rf))
+              push!(t_rows, p_row)
               push!(t_rhs, rhs_hi[p_row])
-            else
-              val_f = value(con_refs[p_row])
-              d_lo = abs(val_f - Float64(rhs_lo[p_row]))
-              d_hi = abs(val_f - Float64(rhs_hi[p_row]))
-              push!(t_rhs, d_lo <= d_hi ? rhs_lo[p_row] : rhs_hi[p_row])
+            end
+          else
+            rlo_f = Float64(rhs_lo[p_row])
+            rhi_f = Float64(rhs_hi[p_row])
+            dlo = abs(act_f - rlo_f) / (1.0 + abs(rlo_f))
+            dhi = abs(act_f - rhi_f) / (1.0 + abs(rhi_f))
+            if dlo <= tol_af && dlo <= dhi
+              push!(t_rows, p_row)
+              push!(t_rhs, rhs_lo[p_row])
+            elseif dhi <= tol_af
+              push!(t_rows, p_row)
+              push!(t_rhs, rhs_hi[p_row])
             end
           end
         end
       end
 
-      k = length(b_vars)
+      k = length(bv_cur)
+      proj_ok = true
       if k > 0
-        w_nb = copy(w_ex)
-        for q in b_vars
-          w_nb[q] = zero(ExactRational)
+        w_0 = Vector{ExactRational}(undef, k)
+        for (idx, q) in enumerate(bv_cur)
+          j = em.cont_vars[q]
+          rq = continued_fraction_rational(w_f[q], 1_000_000)
+          isfinite(em.lvar[j]) && (rq = max(rq, em.lvar[j]))
+          isfinite(em.uvar[j]) && (rq = min(rq, em.uvar[j]))
+          w_0[idx] = rq
         end
-        nonbasic_contrib = AC[t_rows, :] * w_nb
-        rhs_B = t_rhs .- nonbasic_contrib
-        B_mat = AC[t_rows, b_vars]
-        w_B = if k == length(t_rows)
-          try
-            solve_exact_linear_system(B_mat, rhs_B)
-          catch
-            ok_r, sol_r = solve_exact_rectangular_system(B_mat, rhs_B)
-            ok_r || error("Singular rectangular basis fallback failed")
-            sol_r
+        if isempty(t_rows)
+          for (idx, q) in enumerate(bv_cur)
+            w_cur[q] = w_0[idx]
           end
         else
-          ok_r, sol_r = solve_exact_rectangular_system(B_mat, rhs_B)
-          ok_r || error("Rectangular basis system inconsistent")
-          sol_r
-        end
-        for (idx, q) in enumerate(b_vars)
-          w_ex[q] = w_B[idx]
+          w_nb = copy(w_cur)
+          for q in bv_cur
+            w_nb[q] = zero(ExactRational)
+          end
+          B_mat = AC[t_rows, bv_cur]
+          rhs_res = (t_rhs .- (AC[t_rows, :] * w_nb)) .- (B_mat * w_0)
+          ok_r, delta = try
+            solve_exact_rectangular_system(B_mat, rhs_res)
+          catch
+            (false, ExactRational[])
+          end
+          if ok_r
+            for (idx, q) in enumerate(bv_cur)
+              w_cur[q] = w_0[idx] + delta[idx]
+            end
+          else
+            proj_ok = false
+          end
         end
       end
-    catch
-      b_ok = false
+
+      proj_ok || continue
+      x_chk = copy(x_star)
+      for q = 1:nC
+        x_chk[em.cont_vars[q]] = w_cur[q]
+      end
+      rep_chk = audit_primal(em, x_chk; tol = tol_q)
+      if rep_chk.is_exact_feasible
+        return (true, w_cur, bv_cur)
+      end
+      if !best_ok || rep_chk.max_violation < best_viol
+        best_ok = true
+        best_viol = rep_chk.max_violation
+        best_w = w_cur
+        best_bvars = bv_cur
+      end
     end
-    return (b_ok, w_ex, b_vars)
+
+    return (best_ok, best_w, best_bvars)
   end
 
   (basis_ok, w_exact, basic_vars) = _extract_exact_basis_vertex()

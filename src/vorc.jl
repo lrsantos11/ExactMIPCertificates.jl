@@ -508,13 +508,14 @@ function _oracle_pop_branch!(orac::_VORCOracle)
 end
 
 # Auxiliary bounded Farkas LP over active node constraints whenever direct MOI Farkas extraction is unavailable
-function _solve_auxiliary_farkas(orac::_VORCOracle)
+function _solve_auxiliary_farkas(orac::_VORCOracle; opt_override = nothing)
   vb = orac.vb
   n = length(vb.em.c)
   act_idxs = sort!(collect(keys(orac.cref_map)))
   m_act = length(act_idxs)
 
-  flp = Model(orac.lp_optimizer)
+  opt_use = opt_override === nothing ? orac.lp_optimizer : opt_override
+  flp = Model(opt_use)
   set_silent(flp)
   lam = Vector{VariableRef}(undef, m_act)
   for (p, idx0) in enumerate(act_idxs)
@@ -544,13 +545,74 @@ function _solve_auxiliary_farkas(orac::_VORCOracle)
   optimize!(flp)
 
   out = Dict{Int, Float64}()
-  if has_values(flp)
-    for (p, idx0) in enumerate(act_idxs)
-      v = value(lam[p])
-      abs(v) > 0.0 && (out[idx0] = v)
+  can_read =
+    has_values(flp) || (
+      try
+        MOI.get(flp, MOI.ResultCount()) >= 1
+      catch
+        false
+      end
+    )
+  if can_read
+    try
+      for (p, idx0) in enumerate(act_idxs)
+        v = value(lam[p])
+        (isfinite(v) && abs(v) > 0.0) && (out[idx0] = v)
+      end
+    catch
+      empty!(out)
     end
   end
+  if isempty(out) && opt_override === nothing && orac.lp_optimizer !== HiGHS.Optimizer
+    return _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer)
+  end
   return out
+end
+
+function _safe_extract_duals(m::Model, cref_map::Dict{Int, ConstraintRef}, negate::Bool)
+  duals = Dict{Int, Float64}()
+  try
+    for (idx0, cref) in cref_map
+      d = negate ? -dual(cref) : dual(cref)
+      (isfinite(d) && abs(d) > 0.0) && (duals[idx0] = d)
+    end
+  catch
+    empty!(duals)
+  end
+  return duals
+end
+
+# Exact-vertex simplex rescue used only if a first-order / GPU oracle stalls or hits NUMERICAL_ERROR
+function _solve_fallback_hi_lp(orac::_VORCOracle, stats::VORCStats)
+  vb = orac.vb
+  em = vb.em
+  n = length(em.c)
+  m_fb = Model(HiGHS.Optimizer)
+  set_silent(m_fb)
+  vars_fb = [@variable(m_fb) for _ = 1:n]
+  cref_fb = Dict{Int, ConstraintRef}()
+  for idx0 in sort!(collect(keys(orac.cref_map)))
+    cref_fb[idx0] = _add_explicit_vipr_con!(m_fb, vars_fb, _get_vipr_con(vb, idx0))
+  end
+  obj_e = AffExpr(0.0)
+  for j = 1:n
+    !iszero(em.c[j]) && add_to_expression!(obj_e, Float64(em.c[j]), vars_fb[j])
+  end
+  em.objsense == :max ? @objective(m_fb, Max, obj_e) : @objective(m_fb, Min, obj_e)
+  stats.num_lp_solves += 1
+  optimize!(m_fb)
+  t_fb = termination_status(m_fb)
+  if t_fb == MOI.INFEASIBLE || t_fb == MOI.INFEASIBLE_OR_UNBOUNDED
+    farkas = _safe_extract_duals(m_fb, cref_fb, false)
+    isempty(farkas) && (farkas = _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer))
+    return (:infeasible, 0.0, Float64[], farkas)
+  elseif t_fb == MOI.OPTIMAL || t_fb == MOI.LOCALLY_SOLVED
+    primals = Float64[value(v) for v in vars_fb]
+    duals = _safe_extract_duals(m_fb, cref_fb, em.objsense == :max)
+    return (:optimal, objective_value(m_fb), primals, duals)
+  else
+    error("Fallback LP oracle returned unexpected status: $t_fb")
+  end
 end
 
 function _oracle_solve_lp!(
@@ -579,12 +641,18 @@ function _oracle_solve_lp!(
 
   if term == MOI.INFEASIBLE || term == MOI.INFEASIBLE_OR_UNBOUNDED
     farkas = Dict{Int, Float64}()
-    if dual_status(m) == MOI.INFEASIBILITY_CERTIFICATE && has_duals(m)
-      for (idx0, cref) in orac.cref_map
-        d = dual(cref)
-        abs(d) > 0.0 && (farkas[idx0] = d)
-      end
-    elseif _CUSTOM_FARKAS_EXTRACTOR[] !== nothing
+    has_cert =
+      dual_status(m) == MOI.INFEASIBILITY_CERTIFICATE || (
+        try
+          MOI.get(m, MOI.ResultCount()) >= 1
+        catch
+          false
+        end
+      )
+    if has_cert
+      farkas = _safe_extract_duals(m, orac.cref_map, false)
+    end
+    if isempty(farkas) && _CUSTOM_FARKAS_EXTRACTOR[] !== nothing
       ext_f = _CUSTOM_FARKAS_EXTRACTOR[](m, orac.cref_map)
       ext_f !== nothing && (farkas = ext_f)
     end
@@ -593,13 +661,43 @@ function _oracle_solve_lp!(
   elseif term == MOI.OPTIMAL || term == MOI.LOCALLY_SOLVED
     primals = Float64[value(v) for v in orac.vars]
     is_max = orac.vb.em.objsense == :max
-    duals = Dict{Int, Float64}()
-    for (idx0, cref) in orac.cref_map
-      # MOI conic dual is >= 0 on Ge and <= 0 on Le regardless of Min/Max; negate for Max ('L' target)
-      d = is_max ? -dual(cref) : dual(cref)
-      abs(d) > 0.0 && (duals[idx0] = d)
-    end
+    duals = _safe_extract_duals(m, orac.cref_map, is_max)
     return (:optimal, objective_value(m), primals, duals)
+  elseif term in (
+    MOI.ALMOST_OPTIMAL,
+    MOI.ALMOST_LOCALLY_SOLVED,
+    MOI.ITERATION_LIMIT,
+    MOI.OTHER_LIMIT,
+    MOI.SLOW_PROGRESS,
+    MOI.NUMERICAL_ERROR,
+    MOI.OTHER_ERROR,
+  )
+    res_cnt = try
+      MOI.get(m, MOI.ResultCount())
+    catch
+      0
+    end
+    if res_cnt >= 1
+      primals = try
+        Float64[value(v) for v in orac.vars]
+      catch
+        Float64[]
+      end
+      if length(primals) == length(orac.vars) && all(isfinite, primals)
+        is_max = orac.vb.em.objsense == :max
+        duals = _safe_extract_duals(m, orac.cref_map, is_max)
+        obj_v = try
+          objective_value(m)
+        catch
+          dot(Float64.(orac.vb.em.c), primals)
+        end
+        return (:suboptimal, obj_v, primals, duals)
+      end
+    end
+    if orac.lp_optimizer !== HiGHS.Optimizer
+      return _solve_fallback_hi_lp(orac, stats)
+    end
+    error("VORC LP oracle returned unexpected status: $term")
   else
     error("VORC LP oracle returned unexpected status: $term")
   end
@@ -1155,6 +1253,7 @@ end
 
 function _exact_flint_bound_fallback(
   orac::_VORCOracle,
+  primals::Vector{Float64},
   duals::Dict{Int, Float64},
   bm::Vector{Tuple{Int, Int}},
   pruning_target::Union{Nothing, ExactRational},
@@ -1162,62 +1261,90 @@ function _exact_flint_bound_fallback(
   vb = orac.vb
   em = vb.em
   n = length(em.c)
-  nb_cons = Int[]
+  cand_sets = Vector{Vector{Int}}()
+
+  nb_basis = Int[]
   try
     for (idx0, cref) in orac.cref_map
-      MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC && push!(nb_cons, idx0)
+      MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC && push!(nb_basis, idx0)
     end
   catch
-    empty!(nb_cons)
+    empty!(nb_basis)
   end
-  if isempty(nb_cons) || length(nb_cons) > 3_500
-    nb_cons = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-12]
-  end
-  (1 <= length(nb_cons) <= 3_500) || return nothing
-  sort!(nb_cons)
+  (1 <= length(nb_basis) <= 3_500) && push!(cand_sets, sort!(nb_basis))
 
-  I_idx = Int[]
-  J_idx = Int[]
-  V_ex = ExactRational[]
-  for (p, idx0) in enumerate(nb_cons)
-    con = _get_vipr_con(vb, idx0)
-    for (j, aij) in con.coeffs
-      if !iszero(aij)
-        push!(I_idx, j)
-        push!(J_idx, p)
-        push!(V_ex, aij)
+  # Complementary-slackness primal-tight active face for basis-free / PDLP / GPU solvers
+  if isempty(cand_sets) && length(primals) == n
+    nb_tight = Int[]
+    for idx0 in keys(orac.cref_map)
+      con = _get_vipr_con(vb, idx0)
+      if con.sense == 'E'
+        push!(nb_tight, idx0)
+      else
+        act = sum((Float64(aij) * primals[j] for (j, aij) in con.coeffs); init = 0.0)
+        rf = Float64(con.rhs)
+        rn = 1.0 + abs(rf) + maximum((abs(Float64(aij)) for (_, aij) in con.coeffs); init = 0.0)
+        slk = abs(act - rf) / rn
+        d_abs = abs(get(duals, idx0, 0.0))
+        if slk <= 1e-6 || (slk <= 1e-4 && d_abs > 1e-9)
+          push!(nb_tight, idx0)
+        end
       end
     end
+    (1 <= length(nb_tight) <= 3_500) && push!(cand_sets, sort!(nb_tight))
   end
-  AT_nb = sparse(I_idx, J_idx, V_ex, n, length(nb_cons))
-  (ok, y_vec) = try
-    solve_exact_rectangular_system(AT_nb, em.c)
-  catch
-    (false, ExactRational[])
-  end
-  ok || return nothing
+
+  nb_d8 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-8]
+  (1 <= length(nb_d8) <= 3_500) && push!(cand_sets, sort!(nb_d8))
+  nb_d12 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-12]
+  (1 <= length(nb_d12) <= 3_500) && push!(cand_sets, sort!(nb_d12))
 
   target_sense = em.objsense == :max ? 'L' : 'G'
   obj_terms = Dict{Int, ExactRational}(j => em.c[j] for j = 1:n if !iszero(em.c[j]))
-  rat_duals = Dict{Int, ExactRational}()
-  for (p, idx0) in enumerate(nb_cons)
-    yv = y_vec[p]
-    iszero(yv) && continue
-    s = _vorc_suitability_sign(yv, _get_vipr_con(vb, idx0).sense)
-    ((target_sense == 'G' && s >= 0) || (target_sense == 'L' && s <= 0)) && (rat_duals[idx0] = yv)
-  end
-  isempty(rat_duals) && return nothing
 
-  core = _vorc_derive_lin_core(vb, rat_duals, obj_terms, target_sense, bm)
-  core === nothing && return nothing
-  (lhs, rhs, terms) = core
-  rnd_app = _is_obj_rnd_applicable(em, lhs)
-  if pruning_target !== nothing
-    eff_rhs = rnd_app ? (target_sense == 'G' ? ceil(rhs) : floor(rhs)) : rhs
-    meets = em.objsense == :max ? (eff_rhs <= pruning_target) : (eff_rhs >= pruning_target)
-    meets || return nothing
+  for nb_cons in cand_sets
+    I_idx = Int[]
+    J_idx = Int[]
+    V_ex = ExactRational[]
+    for (p, idx0) in enumerate(nb_cons)
+      con = _get_vipr_con(vb, idx0)
+      for (j, aij) in con.coeffs
+        if !iszero(aij)
+          push!(I_idx, j)
+          push!(J_idx, p)
+          push!(V_ex, aij)
+        end
+      end
+    end
+    AT_nb = sparse(I_idx, J_idx, V_ex, n, length(nb_cons))
+    (ok, y_vec) = try
+      solve_exact_rectangular_system(AT_nb, em.c)
+    catch
+      (false, ExactRational[])
+    end
+    ok || continue
+
+    rat_duals = Dict{Int, ExactRational}()
+    for (p, idx0) in enumerate(nb_cons)
+      yv = y_vec[p]
+      iszero(yv) && continue
+      s = _vorc_suitability_sign(yv, _get_vipr_con(vb, idx0).sense)
+      ((target_sense == 'G' && s >= 0) || (target_sense == 'L' && s <= 0)) && (rat_duals[idx0] = yv)
+    end
+    isempty(rat_duals) && continue
+
+    core = _vorc_derive_lin_core(vb, rat_duals, obj_terms, target_sense, bm)
+    core === nothing && continue
+    (lhs, rhs, terms) = core
+    rnd_app = _is_obj_rnd_applicable(em, lhs)
+    if pruning_target !== nothing
+      eff_rhs = rnd_app ? (target_sense == 'G' ? ceil(rhs) : floor(rhs)) : rhs
+      meets = em.objsense == :max ? (eff_rhs <= pruning_target) : (eff_rhs >= pruning_target)
+      meets || continue
+    end
+    return ((target_sense, lhs, rhs, terms, rnd_app), 1, Int64(0))
   end
-  return ((target_sense, lhs, rhs, terms, rnd_app), 1, Int64(0))
+  return nothing
 end
 
 function _emit_node_farkas!(
@@ -1255,7 +1382,8 @@ function _try_emit_node_bound!(
   bm::Vector{Tuple{Int, Int}},
   z_lin_star::ExactRational,
   stats::VORCStats,
-  orac::Union{Nothing, _VORCOracle} = nothing,
+  orac::Union{Nothing, _VORCOracle} = nothing;
+  allow_integral_unpruned::Bool = false,
 )
   em = vb.em
   is_int_norm = _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing
@@ -1274,12 +1402,13 @@ function _try_emit_node_bound!(
   end
 
   if casc === nothing && is_int && orac !== nothing
-    casc = _exact_flint_bound_fallback(orac, duals, bm, z_lin_star)
+    casc = _exact_flint_bound_fallback(orac, primals, duals, bm, z_lin_star)
   end
 
   if casc === nothing
-    is_int &&
+    if is_int && !allow_integral_unpruned
       error("LP solution is integral at node, but dual bound could not certify z* = $z_lin_star")
+    end
     return (false, -1)
   end
 
@@ -1306,8 +1435,9 @@ function _try_emit_node_bound!(
   if pruned
     return (true, final_idx0)
   end
-  is_int &&
+  if is_int && !allow_integral_unpruned
     error("LP solution is integral with bound $final_rhs, contradicting target z* = $z_lin_star")
+  end
   return (false, final_idx0)
 end
 
@@ -1383,15 +1513,40 @@ function _vorc_solve_dfs!(
     return _emit_node_farkas!(orac, mults, bm, stats)
   end
 
+  can_fallback_lp = st == :suboptimal || orac.lp_optimizer !== HiGHS.Optimizer
   if z_lin_star === nothing
-    # Infeasibility mode: check for unexpected integral point
+    # Infeasibility mode: check for unexpected integral point (re-verify via simplex if approximate oracle stalled)
     if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
        _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
-      error("LP solution at depth $depth is integral, contradicting MIP infeasibility")
+      if can_fallback_lp
+        (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+        st == :infeasible && return _emit_node_farkas!(orac, mults, bm, stats)
+      end
+      if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+        error("LP solution at depth $depth is integral, contradicting MIP infeasibility")
+      end
     end
   else
-    (pruned, pr_idx) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
+    (pruned, pr_idx) = _try_emit_node_bound!(
+      vb,
+      primals,
+      mults,
+      bm,
+      z_lin_star,
+      stats,
+      orac;
+      allow_integral_unpruned = can_fallback_lp,
+    )
     pruned && return pr_idx
+    if can_fallback_lp &&
+       _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+       _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+      (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+      st == :infeasible && return _emit_node_farkas!(orac, mults, bm, stats)
+      (pruned_fb, pr_idx_fb) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
+      pruned_fb && return pr_idx_fb
+    end
   end
 
   br = if strong
@@ -1591,14 +1746,41 @@ function _bfs_eval_node!(
     return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
   end
 
+  can_fallback_lp = st == :suboptimal || orac.lp_optimizer !== HiGHS.Optimizer
   if z_lin_star === nothing
     if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
        _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
-      error("LP solution at depth $depth is integral, contradicting MIP infeasibility")
+      if can_fallback_lp
+        (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+        st == :infeasible &&
+          return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
+      end
+      if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+        error("LP solution at depth $depth is integral, contradicting MIP infeasibility")
+      end
     end
   else
-    (pruned, pr_idx) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
+    (pruned, pr_idx) = _try_emit_node_bound!(
+      vb,
+      primals,
+      mults,
+      bm,
+      z_lin_star,
+      stats,
+      orac;
+      allow_integral_unpruned = can_fallback_lp,
+    )
     pruned && return (:pruned, pr_idx, Float64[], 0.0)
+    if can_fallback_lp &&
+       _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+       _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+      (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+      st == :infeasible &&
+        return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
+      (pruned_fb, pr_idx_fb) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
+      pruned_fb && return (:pruned, pr_idx_fb, Float64[], 0.0)
+    end
   end
 
   return (:branch, -1, primals, obj_val)
@@ -1751,22 +1933,175 @@ function _is_compact_cut(lhs::Dict{Int, ExactRational}, rhs::ExactRational)
   return true
 end
 
+# Basis-free active-face basis reconstruction for GPU / first-order / barrier LP oracles (e.g. cuOpt)
+# Exploits block triangularity by peeling tight singleton variable-bound rows and applying weighted
+# column-pivoted QR only on the compact interior/active structural core (`k_I <= 800`).
+function _reconstruct_active_basis_cols(
+  vb::VIPRBuilder,
+  cref_map::Dict{Int, ConstraintRef},
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}},
+  primals::Vector{Float64},
+  duals::Union{Nothing, Dict{Int, Float64}},
+)
+  em = vb.em
+  n = length(em.c)
+  length(primals) == n || return nothing
+
+  best_bnd_idx = fill(-1, n)
+  best_bnd_slk = fill(Inf, n)
+  best_bnd_dual = zeros(Float64, n)
+  struct_cands = Tuple{Int, Float64, Float64, Float64}[] # (idx0, weight, slk_abs, -d_abs)
+
+  for idx0 in keys(cref_map)
+    con = _get_vorc_con(vb, idx0, virt_cons)
+    isempty(con.coeffs) && continue
+    act = sum((Float64(aij) * primals[j] for (j, aij) in con.coeffs); init = 0.0)
+    rf = Float64(con.rhs)
+    rn = 1.0 + abs(rf) + maximum((abs(Float64(aij)) for (_, aij) in con.coeffs); init = 0.0)
+    slk =
+      con.sense == 'E' ? abs(act - rf) / rn :
+      (con.sense == 'G' ? (act - rf) / rn : (rf - act) / rn)
+    (con.sense != 'E' && slk > 1e-2) && continue
+    slk_abs = abs(slk)
+    d_abs = duals === nothing ? 0.0 : abs(get(duals, idx0, 0.0))
+
+    if length(con.coeffs) == 1
+      j_only = first(keys(con.coeffs))
+      if con.sense == 'E' || slk_abs <= 1e-4 || d_abs > 1e-9
+        better =
+          best_bnd_idx[j_only] < 0 ||
+          (d_abs > best_bnd_dual[j_only] + 1e-9) ||
+          (abs(d_abs - best_bnd_dual[j_only]) <= 1e-9 && slk_abs < best_bnd_slk[j_only])
+        if better
+          best_bnd_idx[j_only] = idx0
+          best_bnd_slk[j_only] = slk_abs
+          best_bnd_dual[j_only] = d_abs
+        end
+      end
+    else
+      if con.sense == 'E' || d_abs > 1e-9 || slk_abs <= 1e-4
+        w = if con.sense == 'E'
+          200.0
+        elseif d_abs > 1e-8 && slk_abs <= 1e-3
+          100.0
+        elseif slk_abs <= 1e-6
+          20.0
+        else
+          2.0
+        end
+        push!(struct_cands, (idx0, w, slk_abs, -d_abs))
+      end
+    end
+  end
+
+  m_dual_struct = count(c -> c[2] >= 20.0, struct_cands)
+  in_I = falses(n)
+  peelable = Int[]
+  for j = 1:n
+    f0 = primals[j] - floor(primals[j])
+    is_frac_int = em.is_integer[j] && (1e-4 < f0 < 1.0 - 1e-4)
+    if best_bnd_idx[j] < 0 ||
+       is_frac_int ||
+       (best_bnd_slk[j] > 1e-6 && best_bnd_dual[j] <= 1e-9)
+      in_I[j] = true
+    else
+      push!(peelable, j)
+    end
+  end
+
+  cur_I_cnt = count(in_I)
+  target_I = min(n, max(cur_I_cnt, m_dual_struct))
+  if cur_I_cnt < target_I && !isempty(peelable)
+    sort!(peelable; by = j -> (best_bnd_dual[j], -best_bnd_slk[j], j))
+    take_p = min(length(peelable), target_I - cur_I_cnt)
+    for k = 1:take_p
+      in_I[peelable[k]] = true
+    end
+  end
+
+  I_vars = findall(in_I)
+  B_vars = Int[j for j = 1:n if !in_I[j]]
+  k_I = length(I_vars)
+  k_I > 800 && return nothing
+  if k_I == 0
+    return (collect(1:n), sort!(Int[best_bnd_idx[j] for j in B_vars]))
+  end
+
+  sort!(struct_cands; by = c -> (-c[2], c[3], c[4], c[1]))
+  max_s = min(length(struct_cands), 2 * k_I + 200)
+  cands_I = Tuple{Int, Float64}[(struct_cands[p][1], struct_cands[p][2]) for p = 1:max_s]
+  for j in I_vars
+    best_bnd_idx[j] >= 0 && push!(cands_I, (best_bnd_idx[j], 0.25))
+  end
+  length(cands_I) < k_I && return nothing
+
+  pos_in_I = zeros(Int, n)
+  for (r, j) in enumerate(I_vars)
+    pos_in_I[j] = r
+  end
+
+  m_cand = length(cands_I)
+  W_I = zeros(Float64, k_I, m_cand)
+  for (p, (idx0, wt)) in enumerate(cands_I)
+    con = _get_vorc_con(vb, idx0, virt_cons)
+    col_sq = 0.0
+    for (j, aij) in con.coeffs
+      r = pos_in_I[j]
+      if r > 0
+        vf = Float64(aij)
+        W_I[r, p] = vf
+        col_sq += vf * vf
+      end
+    end
+    if col_sq > 0.0
+      scale = wt / sqrt(col_sq)
+      for r = 1:k_I
+        W_I[r, p] *= scale
+      end
+    end
+  end
+
+  qrf = qr(W_I, ColumnNorm())
+  (size(qrf.R, 1) >= k_I && abs(qrf.R[k_I, k_I]) > 1e-10) || return nothing
+  sel_I = Int[cands_I[qrf.p[t]][1] for t = 1:k_I]
+  nb_cons = sort!(vcat(sel_I, Int[best_bnd_idx[j] for j in B_vars]))
+  length(nb_cons) == n || return nothing
+  return (collect(1:n), nb_cons)
+end
+
 function _extract_oracle_basis_lu(
   orac::_VORCOracle,
   virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
+  primals::Union{Nothing, Vector{Float64}} = nothing,
+  duals::Union{Nothing, Dict{Int, Float64}} = nothing,
 )
   vb = orac.vb
   n = length(vb.em.c)
   basic_vars = Int[]
-  for j = 1:n
-    MOI.get(orac.model, MOI.VariableBasisStatus(), orac.vars[j]) == MOI.BASIC &&
-      push!(basic_vars, j)
-  end
   nb_cons = Int[]
-  for (idx0, cref) in orac.cref_map
-    MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC && push!(nb_cons, idx0)
+  basis_ok = true
+  try
+    for j = 1:n
+      MOI.get(orac.model, MOI.VariableBasisStatus(), orac.vars[j]) == MOI.BASIC &&
+        push!(basic_vars, j)
+    end
+    for (idx0, cref) in orac.cref_map
+      MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC && push!(nb_cons, idx0)
+    end
+    sort!(nb_cons)
+  catch
+    basis_ok = false
+    empty!(basic_vars)
+    empty!(nb_cons)
   end
-  sort!(nb_cons)
+
+  if !basis_ok || isempty(basic_vars) || length(basic_vars) != length(nb_cons)
+    primals === nothing && return nothing
+    rec = _reconstruct_active_basis_cols(vb, orac.cref_map, virt_cons, primals, duals)
+    rec === nothing && return nothing
+    (basic_vars, nb_cons) = rec
+  end
+
   kb = length(basic_vars)
   (kb == 0 || kb != length(nb_cons)) && return nothing
 
@@ -2282,7 +2617,7 @@ function vorc_generate_root_cuts!(
 
   for rnd = 1:cut_rounds
     (cut_deadline_ns > UInt64(0) && time_ns() > cut_deadline_ns) && break
-    (st, lp_obj, primals, _) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    (st, lp_obj, primals, mults_rnd) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
     st == :infeasible && break
     isnan(initial_lp_obj) && (initial_lp_obj = lp_obj)
 
@@ -2305,7 +2640,7 @@ function vorc_generate_root_cuts!(
     end
     prev_lp_obj = lp_obj
 
-    bas = _extract_oracle_basis_lu(orac, virt_cons)
+    bas = _extract_oracle_basis_lu(orac, virt_cons, primals, mults_rnd)
     bas === nothing && break
     (F, AT_B_ex, basic_vars, var_to_bpos, nb_cons) = bas
     kb = length(basic_vars)
@@ -2472,7 +2807,7 @@ function vorc_generate_root_cuts!(
   keep = trues(T_cnt)
   if active_cuts_only
     fill!(keep, false)
-    (st_end, end_lp_obj, _, end_mults) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    (st_end, end_lp_obj, end_primals, end_mults) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
     if st_end == :infeasible
       for t = 1:T_cnt
         v_idx = tentative[t][1]
@@ -2488,7 +2823,18 @@ function vorc_generate_root_cuts!(
       for t = 1:T_cnt
         (v_idx, cref, _) = tentative[t]
         is_act = if zero_obj
-          MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC
+          try
+            MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC
+          catch
+            if length(end_primals) == length(em.c)
+              vcon = virt_cons[v_idx]
+              act_v = sum((Float64(cj) * end_primals[j] for (j, cj) in vcon.coeffs); init = 0.0)
+              rf_v = Float64(vcon.rhs)
+              abs(act_v - rf_v) <= 1e-5 * (1.0 + abs(rf_v))
+            else
+              true
+            end
+          end
         else
           abs(get(end_mults, v_idx, 0.0)) > 1e-9
         end

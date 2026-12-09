@@ -4,6 +4,7 @@ using Random
 using LinearAlgebra
 using SparseArrays
 using JuMP
+import MathOptInterface
 using HiGHS
 using IntervalArithmetic
 using ExactMIPCertificates
