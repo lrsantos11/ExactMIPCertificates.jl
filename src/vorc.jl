@@ -628,7 +628,9 @@ function _oracle_solve_lp!(
       error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
     rem_s = max(1.0, Float64(deadline_ns - now_ns) / 1e9)
     try
-      set_time_limit_sec(m, rem_s)
+      prev_tl = time_limit_sec(m)
+      eff_tl = (prev_tl !== nothing && isfinite(prev_tl) && prev_tl > 0.0) ? min(prev_tl, rem_s) : rem_s
+      set_time_limit_sec(m, eff_tl)
     catch
     end
   end
@@ -636,8 +638,11 @@ function _oracle_solve_lp!(
   optimize!(m)
   term = termination_status(m)
   term == MOI.INTERRUPTED && throw(InterruptException())
-  term == MOI.TIME_LIMIT &&
-    error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
+  if term == MOI.TIME_LIMIT
+    if deadline_ns > UInt64(0) && time_ns() + UInt64(1_500_000_000) >= deadline_ns
+      error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
+    end
+  end
 
   if term == MOI.INFEASIBLE || term == MOI.INFEASIBLE_OR_UNBOUNDED
     farkas = Dict{Int, Float64}()
@@ -667,6 +672,7 @@ function _oracle_solve_lp!(
     MOI.ALMOST_OPTIMAL,
     MOI.ALMOST_LOCALLY_SOLVED,
     MOI.ITERATION_LIMIT,
+    MOI.TIME_LIMIT,
     MOI.OTHER_LIMIT,
     MOI.SLOW_PROGRESS,
     MOI.NUMERICAL_ERROR,
@@ -1084,7 +1090,10 @@ function _reliability_branch_select!(
       now_ns > deadline_ns &&
         error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
       try
-        set_time_limit_sec(orac.model, max(1.0, Float64(deadline_ns - now_ns) / 1e9))
+        rem_sb = max(1.0, Float64(deadline_ns - now_ns) / 1e9)
+        prev_tl = time_limit_sec(orac.model)
+        eff_tl = (prev_tl !== nothing && isfinite(prev_tl) && prev_tl > 0.0) ? min(prev_tl, rem_sb) : rem_sb
+        set_time_limit_sec(orac.model, eff_tl)
       catch
       end
     end
@@ -1099,10 +1108,10 @@ function _reliability_branch_select!(
     optimize!(orac.model)
     t_dn = termination_status(orac.model)
     t_dn == MOI.INTERRUPTED && (delete(orac.model, c_dn); throw(InterruptException()))
-    t_dn == MOI.TIME_LIMIT && (
-      delete(orac.model, c_dn);
+    if t_dn == MOI.TIME_LIMIT && deadline_ns > UInt64(0) && time_ns() + UInt64(1_500_000_000) >= deadline_ns
+      delete(orac.model, c_dn)
       error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
-    )
+    end
     dn_infeas = (t_dn == MOI.INFEASIBLE || t_dn == MOI.INFEASIBLE_OR_UNBOUNDED)
     dn_obj =
       (!dn_infeas && (t_dn == MOI.OPTIMAL || t_dn == MOI.LOCALLY_SOLVED) && has_values(orac.model)) ?
@@ -1115,10 +1124,10 @@ function _reliability_branch_select!(
     optimize!(orac.model)
     t_up = termination_status(orac.model)
     t_up == MOI.INTERRUPTED && (delete(orac.model, c_up); throw(InterruptException()))
-    t_up == MOI.TIME_LIMIT && (
-      delete(orac.model, c_up);
+    if t_up == MOI.TIME_LIMIT && deadline_ns > UInt64(0) && time_ns() + UInt64(1_500_000_000) >= deadline_ns
+      delete(orac.model, c_up)
       error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
-    )
+    end
     up_infeas = (t_up == MOI.INFEASIBLE || t_up == MOI.INFEASIBLE_OR_UNBOUNDED)
     up_obj =
       (!up_infeas && (t_up == MOI.OPTIMAL || t_up == MOI.LOCALLY_SOLVED) && has_values(orac.model)) ?
@@ -1360,6 +1369,11 @@ function _emit_node_farkas!(
     alt_farkas = _solve_auxiliary_farkas(orac)
     casc = vorc_derive_farkas(vb, alt_farkas; bound_map = bm)
   end
+  if casc === nothing && orac.lp_optimizer !== HiGHS.Optimizer
+    alt_hi = _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer)
+    !isempty(alt_hi) && (alt_farkas = alt_hi)
+    casc = vorc_derive_farkas(vb, alt_hi; bound_map = bm)
+  end
   if casc === nothing
     casc = _exact_flint_farkas_fallback(vb, farkas, bm)
   end
@@ -1539,9 +1553,11 @@ function _vorc_solve_dfs!(
       allow_integral_unpruned = can_fallback_lp,
     )
     pruned && return pr_idx
-    if can_fallback_lp &&
-       _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
-       _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+    if st == :suboptimal || (
+         can_fallback_lp &&
+         _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+       )
       (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
       st == :infeasible && return _emit_node_farkas!(orac, mults, bm, stats)
       (pruned_fb, pr_idx_fb) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
@@ -1772,9 +1788,11 @@ function _bfs_eval_node!(
       allow_integral_unpruned = can_fallback_lp,
     )
     pruned && return (:pruned, pr_idx, Float64[], 0.0)
-    if can_fallback_lp &&
-       _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
-       _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+    if st == :suboptimal || (
+         can_fallback_lp &&
+         _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+       )
       (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
       st == :infeasible &&
         return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
