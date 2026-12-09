@@ -1071,12 +1071,14 @@ function _reliability_branch_select!(
     return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   end
 
-  # Zero-overhead phase on small/fast trees (`<= 100` nodes): allow at most a 2-candidate root probe
-  # (`depth == 0`) when the root has few fractional integer variables (`<= 15`), and otherwise spend
-  # 0 extra probe LPs, switching from most-fractional to free DFS pseudocosts only once at least half
-  # of the node's fractional candidates have actual down+up observations.
+  # Zero-overhead phase on small/fast synthetic trees (`m < 150`, `prop <= 20`, `<= 100` nodes),
+  # while enabling top-of-tree strong branching from depth 0 on larger/propagated MILPs (e.g. app1-1).
+  miplib_scale = length(em.lin_rows) >= 150 || stats.num_propagated_bounds > 20
   root_micro_probe = depth == 0 && length(cands) <= 15 && length(em.c) <= 100
-  do_probes = root_micro_probe || (stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10)
+  do_probes =
+    (miplib_scale && depth <= 5) ||
+    root_micro_probe ||
+    (stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10)
   if !do_probes
     n_obs = count(c -> begin
       pc = get(pseudocosts, c[1], nothing)
@@ -1090,18 +1092,21 @@ function _reliability_branch_select!(
   n_strong = 0
   unrel = Tuple{Int, Float64, Float64}[]
   if do_probes
+    rel_thresh = miplib_scale ? 4 : _VORC_RELIABILITY_THRESH
     for c in cands
       pc = get(pseudocosts, c[1], nothing)
       rel =
         pc !== nothing &&
-        pc.down_cnt >= _VORC_RELIABILITY_THRESH &&
-        pc.up_cnt >= _VORC_RELIABILITY_THRESH
+        pc.down_cnt >= rel_thresh &&
+        pc.up_cnt >= rel_thresh
       !rel && push!(unrel, c)
     end
     sort!(unrel; by = x -> x[3], rev = true)
     large_lp = length(em.c) > 5_000 || length(em.lin_rows) > 5_000
     max_probes = if large_lp
       depth <= 2 ? 2 : 0
+    elseif miplib_scale
+      depth == 0 ? 5 : (depth <= 5 ? 4 : 2)
     else
       depth <= 4 ? _VORC_MAX_STRONG_CANDS : 1
     end

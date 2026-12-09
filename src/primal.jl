@@ -454,11 +454,15 @@ function rationalize_primal(
     end
 
     # Basis-free active-set FLINT projection for first-order / barrier / GPU solvers (e.g. cuOpt)
+    # Restricted to moderate continuous subproblems (`nC <= 4_000`) so huge bridged simplex models
+    # (e.g. COPT interval rows on `cbs-cta` with `nC = 22326`) return cleanly to simplex fallback.
+    nC <= 4_000 || return (false, w_ex, b_vars)
     best_ok = false
     best_viol = POS_INF
     best_w = copy(w_ex)
     best_bvars = Int[]
 
+    try
     for tol_af in (1e-7, 1e-5, 1e-4)
       w_cur = zeros(ExactRational, nC)
       bv_cur = Int[]
@@ -568,6 +572,9 @@ function rationalize_primal(
         best_w = w_cur
         best_bvars = bv_cur
       end
+    end
+    catch
+      return (false, w_ex, b_vars)
     end
 
     return (best_ok, best_w, best_bvars)
