@@ -27,8 +27,9 @@ const VORC_CASCADE_DENOMS = Int64[
 
 const _VORC_INT_TOL = 1e-6
 const _VORC_TIGHT_INT_TOL = 1e-12
-const _VORC_RELIABILITY_THRESH = 5
-const _VORC_MAX_STRONG_CANDS = 5
+const _VORC_RELIABILITY_THRESH = 2
+const _VORC_MAX_STRONG_CANDS = 2
+const _VORC_STRONG_START_NODES = 100
 const _VORC_RELIABILITY_MU = 0.2
 
 """
@@ -1046,6 +1047,7 @@ function _reliability_branch_select!(
   stats::VORCStats,
   depth::Int = 0,
   deadline_ns::UInt64 = UInt64(0),
+  z_lin_star::Union{Nothing, ExactRational} = nothing,
 )
   em = orac.vb.em
   cands = Tuple{Int, Float64, Float64}[]
@@ -1059,30 +1061,50 @@ function _reliability_branch_select!(
   length(cands) == 1 && return (cands[1][1], cands[1][2])
 
   # For infeasibility certificates (`RTP infeas`), zero-objective feasibility MIPs, or huge LPs where
-  # strong-branching probes are disabled (`n > 15_000` or `m > 15_000`, so pseudocosts remain uninitialized),
-  # fall back directly to deterministic most-fractional selection (`_select_branch_var`).
+  # strong-branching probes are disabled (`n > 15_000` or `m > 15_000`), fall back directly to
+  # deterministic most-fractional selection (`_select_branch_var`).
   huge_lp = length(em.c) > 15_000 || length(em.lin_rows) > 15_000
   if orac.vb.rtp_infeasible || all(iszero, em.c) || huge_lp
     return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   end
 
+  # Zero-overhead phase on small/fast trees (`<= 100` nodes): never spend extra LP solves on probes,
+  # and keep deterministic most-fractional ordering until enough free DFS pseudocosts accumulate.
+  do_probes = stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10
+  if !do_probes
+    n_obs = count(c -> begin
+      pc = get(pseudocosts, c[1], nothing)
+      pc !== nothing && pc.down_cnt > 0 && pc.up_cnt > 0
+    end, cands)
+    if n_obs < 3
+      return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
+    end
+  end
+
+  n_strong = 0
   unrel = Tuple{Int, Float64, Float64}[]
-  for c in cands
-    pc = get(pseudocosts, c[1], nothing)
-    rel =
-      pc !== nothing &&
-      pc.down_cnt >= _VORC_RELIABILITY_THRESH &&
-      pc.up_cnt >= _VORC_RELIABILITY_THRESH
-    !rel && push!(unrel, c)
+  if do_probes
+    for c in cands
+      pc = get(pseudocosts, c[1], nothing)
+      rel =
+        pc !== nothing &&
+        pc.down_cnt >= _VORC_RELIABILITY_THRESH &&
+        pc.up_cnt >= _VORC_RELIABILITY_THRESH
+      !rel && push!(unrel, c)
+    end
+    sort!(unrel; by = x -> x[3], rev = true)
+    large_lp = length(em.c) > 5_000 || length(em.lin_rows) > 5_000
+    max_probes = if large_lp
+      depth <= 2 ? 2 : 0
+    else
+      depth <= 4 ? _VORC_MAX_STRONG_CANDS : 1
+    end
+    n_strong = min(length(unrel), max_probes)
   end
-  sort!(unrel; by = x -> x[3], rev = true)
-  large_lp = length(em.c) > 5_000 || length(em.lin_rows) > 5_000
-  max_probes = if large_lp
-    depth == 0 ? 4 : (depth <= 2 ? 2 : 0)
-  else
-    depth == 0 ? _VORC_MAX_STRONG_CANDS : (depth <= 5 ? 4 : 2)
-  end
-  n_strong = min(length(unrel), max_probes)
+
+  has_target = z_lin_star !== nothing
+  z_target_f = has_target ? Float64(z_lin_star) : NaN
+  best_one_side_prune = (0, 0.0, -1.0)
 
   for i = 1:n_strong
     if deadline_ns > UInt64(0)
@@ -1135,6 +1157,16 @@ function _reliability_branch_select!(
     delete(orac.model, c_up)
     up_infeas && return (j, val)
 
+    if has_target
+      dn_prunes = em.objsense == :max ? (dn_obj <= z_target_f + 1e-6) : (dn_obj >= z_target_f - 1e-6)
+      up_prunes = em.objsense == :max ? (up_obj <= z_target_f + 1e-6) : (up_obj >= z_target_f - 1e-6)
+      (dn_prunes && up_prunes) && return (j, val)
+      if dn_prunes || up_prunes
+        other_gain = dn_prunes ? abs(up_obj - parent_obj) : abs(dn_obj - parent_obj)
+        other_gain > best_one_side_prune[3] && (best_one_side_prune = (j, val, other_gain))
+      end
+    end
+
     pc = get!(pseudocosts, j) do
       _PseudocostEntry()
     end
@@ -1147,6 +1179,8 @@ function _reliability_branch_select!(
       pc.up_cnt += 1
     end
   end
+
+  best_one_side_prune[1] > 0 && return (best_one_side_prune[1], best_one_side_prune[2])
 
   # Global mean pseudocosts in objective units for uninitialized variable directions
   tot_dn_sum = 0.0
@@ -1495,7 +1529,7 @@ function _emit_unsplit!(
   end
 end
 
-# DFS B&B solver with Szeider's assumption-independence backjumping
+# DFS B&B solver with Szeider's assumption-independence backjumping + free DFS pseudocost learning
 function _vorc_solve_dfs!(
   orac::_VORCOracle,
   eff::Vector{_EffVarBound},
@@ -1505,7 +1539,9 @@ function _vorc_solve_dfs!(
   strong::Bool,
   pseudocosts::Dict{Int, _PseudocostEntry},
   stats::VORCStats,
-  deadline_ns::UInt64 = UInt64(0),
+  deadline_ns::UInt64 = UInt64(0);
+  cached_lp = nothing,
+  parent_branch::Union{Nothing, Tuple{Int, Bool, Float64, Float64}} = nothing,
 )
   if deadline_ns > UInt64(0) && time_ns() > deadline_ns
     error("VORC time limit reached after $(stats.num_bnb_nodes) nodes at depth $depth")
@@ -1520,7 +1556,27 @@ function _vorc_solve_dfs!(
   cp_idx = _try_cp_pruning!(vb, eff, z_lin_star, stats)
   cp_idx !== nothing && return cp_idx
 
-  (st, obj_val, primals, mults) = _oracle_solve_lp!(orac, stats, deadline_ns, depth)
+  (st, obj_val, primals, mults) =
+    cached_lp !== nothing ? cached_lp : _oracle_solve_lp!(orac, stats, deadline_ns, depth)
+
+  # Free pseudocost update from actual child LP solve (0 extra LP calls!)
+  if strong && parent_branch !== nothing && st == :optimal && isfinite(obj_val)
+    (p_var, p_is_down, p_obj, p_span) = parent_branch
+    if isfinite(p_obj) && p_span > 1e-9
+      pc = get!(pseudocosts, p_var) do
+        _PseudocostEntry()
+      end
+      gain = abs(obj_val - p_obj) / p_span
+      if p_is_down
+        pc.down_sum += gain
+        pc.down_cnt += 1
+      else
+        pc.up_sum += gain
+        pc.up_cnt += 1
+      end
+    end
+  end
+
   bm = _eff_to_bound_map(eff)
 
   if st == :infeasible
@@ -1566,7 +1622,16 @@ function _vorc_solve_dfs!(
   end
 
   br = if strong
-    _reliability_branch_select!(orac, primals, obj_val, pseudocosts, stats, depth, deadline_ns)
+    _reliability_branch_select!(
+      orac,
+      primals,
+      obj_val,
+      pseudocosts,
+      stats,
+      depth,
+      deadline_ns,
+      z_lin_star,
+    )
   else
     _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   end
@@ -1577,6 +1642,8 @@ function _vorc_solve_dfs!(
   qval = continued_fraction_rational(bval, 1_000_000)
   split_lo = floor(qval)
   split_hi = split_lo + one(ExactRational)
+  f_dn = max(1e-6, bval - Float64(split_lo))
+  f_up = max(1e-6, Float64(split_hi) - bval)
 
   # Left child: x_bvar <= split_lo
   left_asm = add_assumption!(
@@ -1600,7 +1667,8 @@ function _vorc_solve_dfs!(
       strong,
       pseudocosts,
       stats,
-      deadline_ns,
+      deadline_ns;
+      parent_branch = (bvar, true, obj_val, f_dn),
     )
   finally
     _oracle_pop_branch!(orac)
@@ -1635,7 +1703,8 @@ function _vorc_solve_dfs!(
       strong,
       pseudocosts,
       stats,
-      deadline_ns,
+      deadline_ns;
+      parent_branch = (bvar, false, obj_val, f_up),
     )
   finally
     _oracle_pop_branch!(orac)
@@ -1845,6 +1914,7 @@ function _vorc_solve_bestfs!(
           stats,
           length(branches),
           deadline_ns,
+          z_lin_star,
         )
       else
         _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
@@ -1938,12 +2008,16 @@ end
 #   Construction B: 5-line GMI / MIR Split-Disjunction Cut (2 asm + 2 lin + 1 uns)
 # ---------------------------------------------------------------------------
 
-const _VORC_CUT_DENOMS = Int64[1_000_000, 100_000_000, 10_000_000_000]
-const _VORC_MAX_CUT_COEFF = 100_000
+const _VORC_CUT_DENOMS = Int64[10_000, 1_000_000, 100_000_000]
+const _VORC_MAX_CUT_COEFF = Int128(1_000_000_000_000)
+const _VORC_MAX_CUT_NNZ = 250
 
 function _is_compact_cut(lhs::Dict{Int, ExactRational}, rhs::ExactRational)
-  (abs(numerator(rhs)) <= _VORC_MAX_CUT_COEFF * 100 && denominator(rhs) <= _VORC_MAX_CUT_COEFF) ||
-    return false
+  length(lhs) <= _VORC_MAX_CUT_NNZ || return false
+  (
+    abs(numerator(rhs)) <= _VORC_MAX_CUT_COEFF * 1_000 &&
+    denominator(rhs) <= _VORC_MAX_CUT_COEFF
+  ) || return false
   for (_, c) in lhs
     (abs(numerator(c)) <= _VORC_MAX_CUT_COEFF && denominator(c) <= _VORC_MAX_CUT_COEFF) ||
       return false
@@ -2502,7 +2576,12 @@ function _remap_cut_candidate(cand, idx_remap::Dict{Int, Int})
   end
 end
 
-function _emit_vorc_cut_candidate!(orac::_VORCOracle, cand, stats::VORCStats)
+function _emit_vorc_cut_candidate!(
+  orac::_VORCOracle,
+  cand,
+  stats::VORCStats;
+  existing_cref::Union{Nothing, ConstraintRef} = nothing,
+)
   vb = orac.vb
   (_, kind, lhs_cut, rhs_cut, terms_cg, recipe) = cand
   if kind == :cg
@@ -2511,7 +2590,11 @@ function _emit_vorc_cut_candidate!(orac::_VORCOracle, cand, stats::VORCStats)
     rnd_idx0 = add_cg_round!(vb, 'G', [(lin_idx0, 1 // 1)]; name = "d$(length(vb.derivations))")
     stats.num_rnd_steps += 1
     stats.num_cg_cuts += 1
-    _oracle_add_permanent_con!(orac, rnd_idx0)
+    if existing_cref !== nothing
+      orac.cref_map[rnd_idx0] = existing_cref
+    else
+      _oracle_add_permanent_con!(orac, rnd_idx0)
+    end
     return rnd_idx0
   else
     (d_split, pi0, f_tilde, one_minus_f, eq_mults, npos_rows, nneg_rows) = recipe
@@ -2573,7 +2656,11 @@ function _emit_vorc_cut_candidate!(orac::_VORCOracle, cand, stats::VORCStats)
     )
     stats.num_uns_steps += 1
     stats.num_gmi_cuts += 1
-    _oracle_add_permanent_con!(orac, uns_idx)
+    if existing_cref !== nothing
+      orac.cref_map[uns_idx] = existing_cref
+    else
+      _oracle_add_permanent_con!(orac, uns_idx)
+    end
     return uns_idx
   end
 end
@@ -2599,22 +2686,23 @@ Generate certified root cutting planes inside `orac.vb` and append them permanen
   across all rounds, and only the cuts that are active/binding (`dual != 0`) at the final post-cut
   root LP optimum—plus their DAG ancestors—are emitted into `VIPRBuilder`, eliminating dead-cut bloat.
 """
-function vorc_generate_root_cuts!(
+function _vorc_generate_root_cuts_core!(
   orac::_VORCOracle;
   z_lin_star::Union{Nothing, ExactRational} = nothing,
   cut_rounds::Int = 5,
   cut_mode::Symbol = :auto,
   max_cuts_per_round::Int = 15,
-  max_gmi_cuts::Int = 3,
+  max_gmi_cuts::Int = 25,
   min_cut_efficacy::Float64 = 0.08,
   active_cuts_only::Bool = true,
   deadline_ns::UInt64 = UInt64(0),
   cut_time_budget_sec::Float64 = 15.0,
   stats::VORCStats = VORCStats(),
+  initial_lp = nothing,
 )
   cut_mode in (:auto, :cg, :gmi) ||
     throw(ArgumentError("cut_mode must be :auto, :cg, or :gmi, got $cut_mode"))
-  cut_rounds <= 0 && return 0
+  cut_rounds <= 0 && return (0, initial_lp)
 
   vb = orac.vb
   em = vb.em
@@ -2622,7 +2710,7 @@ function vorc_generate_root_cuts!(
   virt_cons = Dict{Int, _VIPRCon}()
   tentative = Vector{Tuple{Int, ConstraintRef, Any}}() # (virt_idx, cref, cand)
   gmi_tent_cnt = 0
-  allow_gmi_round = true
+  gmi_rounds_used = 0
   cut_deadline_ns = if cut_time_budget_sec > 0.0
     t_cap = time_ns() + round(UInt64, cut_time_budget_sec * 1e9)
     deadline_ns > UInt64(0) ? min(deadline_ns, t_cap) : t_cap
@@ -2632,10 +2720,14 @@ function vorc_generate_root_cuts!(
 
   initial_lp_obj = NaN
   prev_lp_obj = em.objsense == :max ? Inf : -Inf
+  last_solved_lp = initial_lp
 
   for rnd = 1:cut_rounds
     (cut_deadline_ns > UInt64(0) && time_ns() > cut_deadline_ns) && break
-    (st, lp_obj, primals, mults_rnd) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    (st, lp_obj, primals, mults_rnd) =
+      (rnd == 1 && initial_lp !== nothing) ? initial_lp :
+      _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    last_solved_lp = (st, lp_obj, primals, mults_rnd)
     st == :infeasible && break
     isnan(initial_lp_obj) && (initial_lp_obj = lp_obj)
 
@@ -2674,9 +2766,10 @@ function vorc_generate_root_cuts!(
       end
     end
     isempty(frac_vars) && break
-    sort!(frac_vars; by = x -> abs(x[3] - 0.5))
-    length(frac_vars) > 60 && resize!(frac_vars, 60)
+    sort!(frac_vars; by = x -> (!iszero(em.c[x[1]]) ? 0 : 1, abs(x[3] - 0.5)))
+    length(frac_vars) > 80 && resize!(frac_vars, 80)
 
+    allow_gmi_round = gmi_rounds_used == 0
     cands = Any[]
     seen_lhs = Set{Tuple{Dict{Int, ExactRational}, ExactRational}}()
     rhs_e = zeros(Float64, kb)
@@ -2690,7 +2783,7 @@ function vorc_generate_root_cuts!(
         v = y_vec[p]
         (isfinite(v) && abs(v) > 1e-13) && (y_float[idx0] = v)
       end
-      (isempty(y_float) || length(y_float) > 350) && continue
+      (isempty(y_float) || length(y_float) > 1_500) && continue
 
       can_try_gmi = allow_gmi_round && gmi_tent_cnt < max_gmi_cuts
       cand = if cut_mode == :cg
@@ -2814,18 +2907,20 @@ function vorc_generate_root_cuts!(
       push!(tentative, (virt_idx, cref, cand))
     end
     taken_this_round == 0 && break
-    # Keep GMI cuts strictly rank-1 (over original rows) once any GMI cuts are separated
-    gmi_added_this_round > 0 && (allow_gmi_round = false)
+    # Keep GMI cuts strictly rank-1 (over original rows) once a round of GMI cuts is separated
+    gmi_added_this_round > 0 && (gmi_rounds_used += 1)
   end
 
-  isempty(tentative) && return 0
+  isempty(tentative) && return (0, last_solved_lp)
 
   # Determine active/binding cuts at final post-cut root LP
   T_cnt = length(tentative)
   keep = trues(T_cnt)
+  post_lp = nothing
   if active_cuts_only
     fill!(keep, false)
     (st_end, end_lp_obj, end_primals, end_mults) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    post_lp = (st_end, end_lp_obj, end_primals, end_mults)
     if st_end == :infeasible
       for t = 1:T_cnt
         v_idx = tentative[t][1]
@@ -2859,23 +2954,23 @@ function vorc_generate_root_cuts!(
         is_act && (keep[t] = true)
       end
 
-      # Require meaningful bound progress (higher bar for dense cuts to avoid ASCII byte bloat)
-      if any(keep) && !isnan(initial_lp_obj) && z_lin_star !== nothing
+      # Only drop dense cut batches (`mean_nnz > 40`) when they close `< 5%` of root gap (preventing
+      # dense multi-knapsack byte/LP bloat), while keeping all sparse active CG/GMI cuts that strictly
+      # move the root LP bound!
+      if any(keep) && !isnan(initial_lp_obj) && z_lin_star !== nothing && !zero_obj
         init_gap = abs(Float64(z_lin_star) - initial_lp_obj)
         imp = em.objsense == :max ? (initial_lp_obj - end_lp_obj) : (end_lp_obj - initial_lp_obj)
         act_nnz = 0
         act_cnt = 0
-        has_gmi = false
         for t = 1:T_cnt
           if keep[t]
             act_nnz += length(tentative[t][3][3])
             act_cnt += 1
-            tentative[t][3][2] == :gmi && (has_gmi = true)
           end
         end
         mean_nnz = act_cnt > 0 ? (act_nnz / act_cnt) : 0.0
-        min_rel_gap = (mean_nnz > 25.0 || has_gmi) ? 0.08 : 0.02
-        if init_gap > 1e-6 && (imp < min_rel_gap * init_gap || imp < 1e-4)
+        noise_tol = 1e-5 * max(1.0, abs(initial_lp_obj))
+        if imp <= noise_tol || (mean_nnz > 40.0 && init_gap > 1e-6 && imp < 0.05 * init_gap)
           fill!(keep, false)
         end
       end
@@ -2893,24 +2988,68 @@ function vorc_generate_root_cuts!(
     end
   end
 
-  # Remove all temporary tentative constraints from oracle, then emit kept DAG cleanly into vb & oracle
-  for (v_idx, cref, _) in tentative
+  # Delete ONLY inactive tentative cuts (basic slacks!) from orac.model to preserve warm optimal basis,
+  # and remap kept active ConstraintRefs in-place to their emitted VIPR derivation indices!
+  for t = 1:T_cnt
+    (v_idx, cref, _) = tentative[t]
     delete!(orac.cref_map, v_idx)
-    delete(orac.model, cref)
+    if !keep[t]
+      delete(orac.model, cref)
+    end
   end
 
   idx_remap = Dict{Int, Int}()
   total_emitted = 0
   for t = 1:T_cnt
     keep[t] || continue
-    (v_idx, _, cand) = tentative[t]
+    (v_idx, cref, cand) = tentative[t]
     remapped_cand = _remap_cut_candidate(cand, idx_remap)
-    real_idx0 = _emit_vorc_cut_candidate!(orac, remapped_cand, stats)
+    real_idx0 = _emit_vorc_cut_candidate!(orac, remapped_cand, stats; existing_cref = cref)
     idx_remap[v_idx] = real_idx0
     total_emitted += 1
   end
 
-  return total_emitted
+  # Remap dual keys in post_lp if all tentative cuts were kept so depth-0 DFS reuses post_lp in 0 LP solves
+  cached_out = nothing
+  if post_lp !== nothing && all(keep)
+    (st_e, obj_e, prim_e, mults_e) = post_lp
+    remapped_mults = Dict{Int, Float64}()
+    for (k_i, v_m) in mults_e
+      remapped_mults[get(idx_remap, k_i, k_i)] = v_m
+    end
+    cached_out = (st_e, obj_e, prim_e, remapped_mults)
+  end
+
+  return (total_emitted, cached_out)
+end
+
+function vorc_generate_root_cuts!(
+  orac::_VORCOracle;
+  z_lin_star::Union{Nothing, ExactRational} = nothing,
+  cut_rounds::Int = 5,
+  cut_mode::Symbol = :auto,
+  max_cuts_per_round::Int = 15,
+  max_gmi_cuts::Int = 25,
+  min_cut_efficacy::Float64 = 0.08,
+  active_cuts_only::Bool = true,
+  deadline_ns::UInt64 = UInt64(0),
+  cut_time_budget_sec::Float64 = 15.0,
+  stats::VORCStats = VORCStats(),
+)
+  (emitted, _) = _vorc_generate_root_cuts_core!(
+    orac;
+    z_lin_star = z_lin_star,
+    cut_rounds = cut_rounds,
+    cut_mode = cut_mode,
+    max_cuts_per_round = max_cuts_per_round,
+    max_gmi_cuts = max_gmi_cuts,
+    min_cut_efficacy = min_cut_efficacy,
+    active_cuts_only = active_cuts_only,
+    deadline_ns = deadline_ns,
+    cut_time_budget_sec = cut_time_budget_sec,
+    stats = stats,
+  )
+  return emitted
 end
 
 # Helper: solve initial MIP via black-box solver when x_star is not supplied
@@ -3003,7 +3142,7 @@ function synthesize_vipr(
   cut_rounds::Int = 0,
   cut_mode::Symbol = :auto,
   max_cuts_per_round::Int = 15,
-  max_gmi_cuts::Int = 3,
+  max_gmi_cuts::Int = 25,
   min_cut_efficacy::Float64 = 0.08,
   active_cuts_only::Bool = true,
   max_nodes::Int = 50_000,
@@ -3083,10 +3222,15 @@ function synthesize_vipr(
     root_closed_idx0 = -1
     huge_lp = length(em.c) > 15_000 || length(em.lin_rows) > 15_000
     do_propagate = propagate && !huge_lp
+    root_lp0 = nothing
 
-    # Early unpropagated root-LP check so 1-node instances do not emit redundant propagation DER lines
-    if do_propagate
-      (st0, _, _, mults0) = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+    # Single upfront root-LP solve whenever propagation or root cuts are active:
+    # 1) Closes 1-node instances immediately in 1 LP solve with zero redundant propagation/cut work;
+    # 2) Otherwise passes `root_lp0` directly into Round 1 of `vorc_generate_root_cuts!` (or depth-0 DFS)
+    #    whenever `prop_bounds` is empty, eliminating duplicate root LP solves!
+    if do_propagate || cut_rounds > 0
+      root_lp0 = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
+      (st0, _, prim0, mults0) = root_lp0
       bm0 = _eff_to_bound_map(eff0)
       if st0 == :infeasible
         casc_f = vorc_derive_farkas(vb, mults0; bound_map = bm0)
@@ -3100,6 +3244,9 @@ function synthesize_vipr(
         end
       elseif z_lin_star !== nothing
         casc_b = vorc_derive_bound(vb, mults0; bound_map = bm0, pruning_target = z_lin_star)
+        if casc_b === nothing && _select_branch_var(prim0, em.is_integer, _VORC_INT_TOL) === nothing
+          casc_b = _exact_flint_bound_fallback(orac, prim0, mults0, bm0, z_lin_star)
+        end
         if casc_b !== nothing
           ((tsense, _, rhs0, terms0, rnd_app0), level_b, max_db) = casc_b
           level_b == 1 ? (stats.quick_count += 1) : (stats.cascade_count += 1)
@@ -3126,18 +3273,26 @@ function synthesize_vipr(
     else
       prop_bounds =
         do_propagate ? vorc_propagate_bounds!(vb; stats = stats) : Tuple{Int, Char, Int}[]
+      cached_root_lp = root_lp0
       if !isempty(prop_bounds)
-        # Rebuild fresh LP oracle so propagated root LP starts from a clean cold crash basis
-        # rather than warm-starting from an unpropagated degenerate face
-        orac = _VORCOracle(vb, lp_optimizer)
-        for (_, _, der_idx0) in prop_bounds
-          _oracle_add_permanent_con!(orac, der_idx0)
+        cached_root_lp = nothing
+        if length(prop_bounds) > 50
+          # Rebuild fresh LP oracle when many bounds tighten (e.g. app1-1) so simplex starts from a clean cold crash basis
+          orac = _VORCOracle(vb, lp_optimizer)
+          for (_, _, der_idx0) in prop_bounds
+            _oracle_add_permanent_con!(orac, der_idx0)
+          end
+        else
+          # Incremental bound addition preserves the warm root simplex basis on moderate tightenings
+          for (_, _, der_idx0) in prop_bounds
+            _oracle_add_permanent_con!(orac, der_idx0)
+          end
         end
       end
 
       if cut_rounds > 0
         cut_budget = time_limit_sec > 0.0 ? min(15.0, 0.15 * time_limit_sec) : 15.0
-        vorc_generate_root_cuts!(
+        (_, cached_root_lp) = _vorc_generate_root_cuts_core!(
           orac;
           z_lin_star = z_lin_star,
           cut_rounds = cut_rounds,
@@ -3149,6 +3304,7 @@ function synthesize_vipr(
           deadline_ns = deadline_ns,
           cut_time_budget_sec = cut_budget,
           stats = stats,
+          initial_lp = cached_root_lp,
         )
       end
 
@@ -3164,7 +3320,8 @@ function synthesize_vipr(
           strong_branching,
           pseudocosts,
           stats,
-          deadline_ns,
+          deadline_ns;
+          cached_lp = cached_root_lp,
         )
       else
         _vorc_solve_bestfs!(orac, z_lin_star, max_nodes, strong_branching, stats, deadline_ns)

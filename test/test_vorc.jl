@@ -550,4 +550,49 @@ ENDATA
     @test res_zero_bf.status == :optimal_certified
     @test res_zero_bf.verification.is_valid
   end
+
+  @testset "High-Denominator GMI Split Cut & Root LP Reuse Regressions" begin
+    # 1. Mixed-integer split with coefficients > 10^5 where CG cannot separate (continuous y)
+    #    and Construction B (5-line GMI) closes the entire gap at the root in 1 B&B node
+    jm_hd = GenericModel{ExactRational}()
+    @variable(jm_hd, x_hd, Bin)
+    @variable(jm_hd, y_hd >= 0)
+    @constraint(jm_hd, -200_003 * x_hd + 400_007 * y_hd >= -100_001)
+    @objective(jm_hd, Min, -x_hd + 10 * y_hd)
+    em_hd = ExactModel(jm_hd; name = "HighDenomGMI")
+
+    res_hd = synthesize_vipr(
+      em_hd;
+      cut_rounds = 3,
+      cut_mode = :auto,
+      propagate = true,
+      strong_branching = true,
+      verify = true,
+    )
+    @test res_hd.status == :optimal_certified
+    @test res_hd.obj_exact == 0 // 1
+    @test res_hd.stats.num_gmi_cuts >= 1
+    @test res_hd.stats.num_bnb_nodes == 1
+    @test res_hd.verification.is_valid
+
+    # 2. LP-tight exemplar solves root LP exactly once even when propagate + cut_rounds + strong_branching are all enabled
+    jm_t1 = GenericModel{ExactRational}()
+    @variable(jm_t1, x_t1[1:2], Bin)
+    @constraint(jm_t1, x_t1[1] + x_t1[2] <= 1)
+    @objective(jm_t1, Max, 2 * x_t1[1] + x_t1[2])
+    em_t1 = ExactModel(jm_t1; name = "SingleRootLPSolve")
+
+    res_t1 = synthesize_vipr(
+      em_t1;
+      propagate = true,
+      cut_rounds = 5,
+      strong_branching = true,
+      verify = true,
+    )
+    @test res_t1.status == :optimal_certified
+    @test res_t1.obj_exact == 2 // 1
+    @test res_t1.stats.num_bnb_nodes == 1
+    @test res_t1.stats.num_lp_solves == 1
+    @test res_t1.verification.is_valid
+  end
 end
