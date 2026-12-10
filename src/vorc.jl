@@ -1072,11 +1072,12 @@ function _reliability_branch_select!(
   end
 
   # Zero-overhead phase on small/fast synthetic trees (`m < 150`, `prop <= 20`, `<= 100` nodes),
-  # while enabling top-of-tree strong branching from depth 0 on larger/propagated MILPs (e.g. app1-1).
+  # while running full depth-adaptive reliability probing (including Farkas infeasibility probes at
+  # all depths) on larger/propagated MILPs (`miplib_scale`, e.g. app1-1).
   miplib_scale = length(em.lin_rows) >= 150 || stats.num_propagated_bounds > 20
   root_micro_probe = depth == 0 && length(cands) <= 15 && length(em.c) <= 100
   do_probes =
-    (miplib_scale && depth <= 5) ||
+    miplib_scale ||
     root_micro_probe ||
     (stats.num_bnb_nodes > _VORC_STRONG_START_NODES && depth <= 10)
   if !do_probes
@@ -1092,7 +1093,7 @@ function _reliability_branch_select!(
   n_strong = 0
   unrel = Tuple{Int, Float64, Float64}[]
   if do_probes
-    rel_thresh = miplib_scale ? 4 : _VORC_RELIABILITY_THRESH
+    rel_thresh = miplib_scale ? 5 : _VORC_RELIABILITY_THRESH
     for c in cands
       pc = get(pseudocosts, c[1], nothing)
       rel =
@@ -1104,7 +1105,7 @@ function _reliability_branch_select!(
     sort!(unrel; by = x -> x[3], rev = true)
     large_lp = length(em.c) > 5_000 || length(em.lin_rows) > 5_000
     max_probes = if large_lp
-      depth <= 2 ? 2 : 0
+      depth == 0 ? 4 : (depth <= 2 ? 2 : 0)
     elseif miplib_scale
       depth == 0 ? 5 : (depth <= 5 ? 4 : 2)
     else
@@ -1113,7 +1114,7 @@ function _reliability_branch_select!(
     n_strong = min(length(unrel), max_probes)
   end
 
-  has_target = z_lin_star !== nothing
+  has_target = !miplib_scale && z_lin_star !== nothing
   z_target_f = has_target ? Float64(z_lin_star) : NaN
   best_one_side_prune = (0, 0.0, -1.0)
 
@@ -1236,7 +1237,7 @@ function _exact_flint_farkas_fallback(
   bm::Vector{Tuple{Int, Int}},
 )
   supp = Int[idx0 for (idx0, v) in float_farkas if isfinite(v) && abs(v) > 1e-12]
-  (2 <= length(supp) <= 2_500) || return nothing
+  (2 <= length(supp) <= 800) || return nothing
   sort!(supp)
 
   piv_idx0 = supp[1]
@@ -1325,7 +1326,7 @@ function _exact_flint_bound_fallback(
   catch
     empty!(nb_basis)
   end
-  (1 <= length(nb_basis) <= 3_500) && push!(cand_sets, sort!(nb_basis))
+  (1 <= length(nb_basis) <= 800) && push!(cand_sets, sort!(nb_basis))
 
   # Complementary-slackness primal-tight active face for basis-free / PDLP / GPU solvers
   if isempty(cand_sets) && length(primals) == n
@@ -1345,13 +1346,13 @@ function _exact_flint_bound_fallback(
         end
       end
     end
-    (1 <= length(nb_tight) <= 3_500) && push!(cand_sets, sort!(nb_tight))
+    (1 <= length(nb_tight) <= 800) && push!(cand_sets, sort!(nb_tight))
   end
 
   nb_d8 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-8]
-  (1 <= length(nb_d8) <= 3_500) && push!(cand_sets, sort!(nb_d8))
+  (1 <= length(nb_d8) <= 800) && push!(cand_sets, sort!(nb_d8))
   nb_d12 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-12]
-  (1 <= length(nb_d12) <= 3_500) && push!(cand_sets, sort!(nb_d12))
+  (1 <= length(nb_d12) <= 800) && push!(cand_sets, sort!(nb_d12))
 
   target_sense = em.objsense == :max ? 'L' : 'G'
   obj_terms = Dict{Int, ExactRational}(j => em.c[j] for j = 1:n if !iszero(em.c[j]))
@@ -1570,8 +1571,10 @@ function _vorc_solve_dfs!(
   (st, obj_val, primals, mults) =
     cached_lp !== nothing ? cached_lp : _oracle_solve_lp!(orac, stats, deadline_ns, depth)
 
-  # Free pseudocost update from actual child LP solve (0 extra LP calls!)
-  if strong && parent_branch !== nothing && st == :optimal && isfinite(obj_val)
+  # Free pseudocost update from actual child LP solve on synthetic trees (skipped on miplib_scale
+  # so degenerate zero-gain pivots do not suppress reliability infeasibility probing).
+  miplib_dfs = length(em.lin_rows) >= 150 || stats.num_propagated_bounds > 20
+  if strong && !miplib_dfs && parent_branch !== nothing && st == :optimal && isfinite(obj_val)
     (p_var, p_is_down, p_obj, p_span) = parent_branch
     if isfinite(p_obj) && p_span > 1e-9
       pc = get!(pseudocosts, p_var) do
@@ -2982,7 +2985,10 @@ function _vorc_generate_root_cuts_core!(
         mean_nnz = act_cnt > 0 ? (act_nnz / act_cnt) : 0.0
         noise_tol = 1e-5 * max(1.0, abs(initial_lp_obj))
         is_dense_batch = mean_nnz >= 12.0 && mean_nnz > 0.25 * length(em.c)
-        if imp <= noise_tol || (is_dense_batch && init_gap > 1e-6 && imp < 0.12 * init_gap)
+        heavily_propagated = stats.num_propagated_bounds > 50
+        if imp <= noise_tol ||
+           (is_dense_batch && init_gap > 1e-6 && imp < 0.12 * init_gap) ||
+           (heavily_propagated && init_gap > 1e-6 && imp < 0.05 * init_gap)
           fill!(keep, false)
         end
       end
@@ -3304,7 +3310,8 @@ function synthesize_vipr(
 
       if cut_rounds > 0
         cut_budget = time_limit_sec > 0.0 ? min(15.0, 0.15 * time_limit_sec) : 15.0
-        (_, cached_root_lp) = _vorc_generate_root_cuts_core!(
+        n_lp_before_cuts = stats.num_lp_solves
+        (emitted_cuts, cached_root_lp) = _vorc_generate_root_cuts_core!(
           orac;
           z_lin_star = z_lin_star,
           cut_rounds = cut_rounds,
@@ -3318,6 +3325,15 @@ function synthesize_vipr(
           stats = stats,
           initial_lp = cached_root_lp,
         )
+        # If tentative cuts were added and all discarded on a heavily propagated model (e.g. app1-1),
+        # restore a clean cold crash basis so discarded tentative pivots do not trap DFS on a degenerate face.
+        if emitted_cuts == 0 && length(prop_bounds) > 50 && stats.num_lp_solves > n_lp_before_cuts + 1
+          orac = _VORCOracle(vb, lp_optimizer)
+          for (_, _, der_idx0) in prop_bounds
+            _oracle_add_permanent_con!(orac, der_idx0)
+          end
+          cached_root_lp = nothing
+        end
       end
 
       if search == :dfs
