@@ -48,3 +48,28 @@ res = synthesize_vipr(em; x_star = rat.x_exact, propagate = true, strong_branchi
 - **Complete Neumaier & Shcherbina (*Math. Program.*, 99:283–296, 2004) Safety Suite:**
   - `neumaier_shcherbina_mip`, `safe_objective_bound`, `compute_safe_lp_bound` (exact $\mathbb{Q}$ and outward-rounded `IntervalArithmetic`, plus pure-Julia `Tulip.Optimizer{BigFloat}` support), `safe_infeasibility_certificate`, `certify_lp_infeasibility`, `mir_rounding_lemma`, `safe_mir_pair_cut`, and `safe_generalized_gomory_cut`.
 - **On-Demand MIPLIB 2017 Fetcher:** `Scratch.jl`-backed `fetch_miplib_mps` and `fetch_miplib_sol` with gzip header validation.
+
+## Oracle provenance, strict mode and ε-optimality
+
+```julia
+# Strict mode: every floating-point hint behind the certificate comes from `lp_optimizer`
+res = synthesize_vipr(em; lp_optimizer = my_lp, fallback_optimizer = nothing, root_margin_probe = true)
+oracle_pure(res.stats)            # true iff no fallback solver was consulted
+res.stats.bound_src_exact_face    # bound steps recovered exactly (FLINT) on the oracle's active face
+res.stats.root_margin             # unit-margin diagnostic of the root duals
+
+# Basis-free first-order oracles (e.g. crossover-free PDLP): ignore oracle duals entirely and
+# recover multipliers exactly from the primal active face
+res = synthesize_vipr(em; lp_optimizer = pdlp, fallback_optimizer = nothing, primal_only = true)
+
+# ε-optimality: certify RTP range [t, z̃] for a witness that is only ε-optimal
+res = synthesize_vipr(em; x_star = x̃, dual_target = t)   # res.status == :range_certified
+
+# A witness beaten by an exact-feasible point found during the search raises
+# SuboptimalWitnessError(obj_claimed, obj_better, x_better)
+```
+
+`verify_vipr` performs explicit structural checks (variable and constraint indices in range,
+references only to strictly earlier constraints, no duplicate coefficients, valid senses, finite
+data) before any arithmetic. Certificates should additionally be validated with the official
+`viprchk` (see `scripts/06_viprchk.jl` in ExactMIPCertificatesExperiments).

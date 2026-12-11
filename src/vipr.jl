@@ -545,6 +545,13 @@ function verify_vipr(path::AbstractString)
   end
 end
 
+# Malformed-certificate error raised by explicit structural checks inside `verify_vipr`
+struct _VIPRFormatError <: Exception
+  msg::String
+end
+Base.showerror(io::IO, e::_VIPRFormatError) = print(io, "Malformed VIPR certificate: ", e.msg)
+@inline _vipr_require(cond::Bool, msg) = cond || throw(_VIPRFormatError(string(msg)))
+
 function verify_vipr(io::IO)
   # Token-stream parser ignoring '%' comment lines
   tokens = String[]
@@ -555,14 +562,36 @@ function verify_vipr(io::IO)
   end
 
   pos = Ref(1)
-  next_tok() = (t = tokens[pos[]]; pos[] += 1; t)
-  next_int() = parse(Int, next_tok())
+  function next_tok()
+    _vipr_require(pos[] <= length(tokens), "unexpected end of file")
+    t = tokens[pos[]]
+    pos[] += 1
+    return t
+  end
+  function next_int()
+    t = next_tok()
+    v = tryparse(Int, t)
+    _vipr_require(v !== nothing, "expected an integer, got '$t'")
+    return v
+  end
   function next_vipr_rat()
     t = next_tok()
     low = lowercase(t)
     (low == "inf" || low == "+inf") && return POS_INF
     low == "-inf" && return NEG_INF
     return _parse_exact_token(t)
+  end
+  # Finite rational (coefficients, right-hand sides and solution values may never be infinite)
+  function next_finite_rat(what)
+    v = next_vipr_rat()
+    _vipr_require(isfinite(v), "infinite value in $what")
+    return v
+  end
+  # 0-based variable index, checked against VAR
+  function next_var_idx1(nvar_, what)
+    j0 = next_int()
+    _vipr_require(0 <= j0 < nvar_, "variable index $j0 out of range [0, $nvar_) in $what")
+    return j0 + 1
   end
 
   try
@@ -582,42 +611,54 @@ function verify_vipr(io::IO)
     next_tok() == "VAR" ||
       return VIPRVerifyReport(false, :unknown, NEG_INF, POS_INF, 0, 0, 0, "Expected VAR")
     nvar = next_int()
+    _vipr_require(nvar >= 0, "negative VAR count")
     varnames = [next_tok() for _ = 1:nvar]
 
     next_tok() == "INT" ||
       return VIPRVerifyReport(false, :unknown, NEG_INF, POS_INF, nvar, 0, 0, "Expected INT")
     nint = next_int()
+    _vipr_require(0 <= nint <= nvar, "INT count $nint out of range")
     int_mask = falses(nvar)
     for _ = 1:nint
-      j0 = next_int()
-      int_mask[j0 + 1] = true
+      int_mask[next_var_idx1(nvar, "INT")] = true
     end
 
     next_tok() == "OBJ" ||
       return VIPRVerifyReport(false, :unknown, NEG_INF, POS_INF, nvar, 0, 0, "Expected OBJ")
     sense_tok = lowercase(next_tok())
     objsense = sense_tok == "max" ? :max : :min
+    _vipr_require(sense_tok in ("min", "max"), "OBJ sense must be min or max, got '$sense_tok'")
     obj_nnz = next_int()
+    _vipr_require(obj_nnz >= 0, "negative OBJ count")
     obj_coeffs = Dict{Int, ExactRational}()
+    obj_seen = Set{Int}()
     for _ = 1:obj_nnz
-      j1 = next_int() + 1
-      val = next_vipr_rat()
+      j1 = next_var_idx1(nvar, "OBJ")
+      _vipr_require(!(j1 in obj_seen), "duplicate variable index $(j1 - 1) in OBJ")
+      push!(obj_seen, j1)
+      val = next_finite_rat("OBJ")
       !iszero(val) && (obj_coeffs[j1] = val)
     end
 
     function _read_con_lhs()
       cname = next_tok()
-      csense = only(next_tok())
-      crhs = next_vipr_rat()
+      stok = next_tok()
+      _vipr_require(stok in ("G", "L", "E"), "constraint $cname has invalid sense '$stok'")
+      csense = only(stok)
+      crhs = next_finite_rat("right-hand side of $cname")
       ntok = next_tok()
       ccoeffs = if ntok == "OBJ"
         copy(obj_coeffs)
       else
-        k = parse(Int, ntok)
+        k = tryparse(Int, ntok)
+        _vipr_require(k !== nothing && k >= 0, "invalid coefficient count '$ntok' in $cname")
         d = Dict{Int, ExactRational}()
+        seen = Set{Int}()
         for _ = 1:k
-          j1 = next_int() + 1
-          v = next_vipr_rat()
+          j1 = next_var_idx1(nvar, cname)
+          _vipr_require(!(j1 in seen), "duplicate variable index $(j1 - 1) in $cname")
+          push!(seen, j1)
+          v = next_finite_rat(cname)
           !iszero(v) && (d[j1] = v)
         end
         d
@@ -628,6 +669,7 @@ function verify_vipr(io::IO)
     next_tok() == "CON" ||
       return VIPRVerifyReport(false, :unknown, NEG_INF, POS_INF, nvar, 0, 0, "Expected CON")
     ncon = next_int()
+    _vipr_require(ncon >= 0, "negative CON count")
     _nbnd = next_int()
     all_cons = Vector{_VIPRCon}(undef, ncon)
     for i = 1:ncon
@@ -650,13 +692,18 @@ function verify_vipr(io::IO)
     tok = pos[] <= length(tokens) ? next_tok() : "END"
     if tok == "SOL"
       nsol = next_int()
+      _vipr_require(nsol >= 0, "negative SOL count")
       for _ = 1:nsol
         _sname = next_tok()
         snnz = next_int()
+        _vipr_require(snnz >= 0, "negative entry count in SOL $_sname")
         x = zeros(ExactRational, nvar)
+        sol_seen = Set{Int}()
         for _ = 1:snnz
-          j1 = next_int() + 1
-          x[j1] = next_vipr_rat()
+          j1 = next_var_idx1(nvar, "SOL $_sname")
+          _vipr_require(!(j1 in sol_seen), "duplicate variable index $(j1 - 1) in SOL $_sname")
+          push!(sol_seen, j1)
+          x[j1] = next_finite_rat("SOL $_sname")
         end
         # Verify x satisfies integrality and all base CON constraints
         for j = 1:nvar
@@ -702,6 +749,7 @@ function verify_vipr(io::IO)
 
     if tok == "DER"
       nder = next_int()
+      _vipr_require(nder >= 0, "negative DER count")
       for d_iter = 1:nder
         c_der = _read_con_lhs()
         idx0 = length(all_cons)
@@ -734,13 +782,23 @@ function verify_vipr(io::IO)
           push!(is_asm_idx, idx0)
 
         elseif rule_tok == "lin" || rule_tok == "rnd"
+          rule_tok == "rnd" && _vipr_require(
+            c_der.sense != 'E',
+            "rnd derivation $(c_der.name) must have sense G or L",
+          )
           nterms = next_int()
+          _vipr_require(nterms >= 0, "negative term count in $(c_der.name)")
           comb = Dict{Int, ExactRational}()
           rhs_c = zero(ExactRational)
           aset = Set{Int}()
           for _ = 1:nterms
             src_i0 = next_int()
-            lam = next_vipr_rat()
+            # Only strictly earlier constraints may be referenced (acyclic derivation)
+            _vipr_require(
+              0 <= src_i0 < idx0,
+              "DER $(c_der.name) references index $src_i0 outside [0, $idx0)",
+            )
+            lam = next_finite_rat("multiplier in $(c_der.name)")
             iszero(lam) && continue
             src = all_cons[src_i0 + 1]
             if c_der.sense == 'G'
@@ -830,6 +888,12 @@ function verify_vipr(io::IO)
 
         elseif rule_tok == "uns"
           i1, l1, i2, l2 = next_int(), next_int(), next_int(), next_int()
+          for q in (i1, l1, i2, l2)
+            _vipr_require(
+              0 <= q < idx0,
+              "uns in $(c_der.name) references index $q outside [0, $idx0)",
+            )
+          end
           next_tok() == "}" || return VIPRVerifyReport(
             false,
             rtp_kind,
@@ -981,6 +1045,7 @@ function verify_vipr(io::IO)
       return VIPRVerifyReport(true, :range, target_lb, target_ub, nvar, ncon, nder, "")
     end
   catch err
+    err isa InterruptException && rethrow(err)
     return VIPRVerifyReport(false, :unknown, NEG_INF, POS_INF, 0, 0, 0, sprint(showerror, err))
   end
 end

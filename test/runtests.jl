@@ -14,4 +14,5 @@ using ExactMIPCertificates
   include("test_primal_and_indicators.jl")
   include("test_vipr.jl")
   include("test_vorc.jl")
+  include("test_provenance.jl")
 end

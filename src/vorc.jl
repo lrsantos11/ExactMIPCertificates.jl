@@ -97,25 +97,109 @@ end
 
 Execution and certificate compactness statistics collected during Szeider `VORC` proof synthesis.
 """
-mutable struct VORCStats
-  num_bnb_nodes::Int
-  num_lp_solves::Int
-  num_lin_steps::Int
-  num_rnd_steps::Int
-  num_asm_steps::Int
-  num_uns_steps::Int
-  num_propagated_bounds::Int
-  num_cg_cuts::Int
-  num_gmi_cuts::Int
-  num_cp_domain_pruned::Int
-  num_cp_bound_pruned::Int
-  num_backjumps::Int
-  quick_count::Int
-  cascade_count::Int
-  max_cascade_denom::Int64
+Base.@kwdef mutable struct VORCStats
+  num_bnb_nodes::Int = 0
+  num_lp_solves::Int = 0
+  num_lin_steps::Int = 0
+  num_rnd_steps::Int = 0
+  num_asm_steps::Int = 0
+  num_uns_steps::Int = 0
+  num_propagated_bounds::Int = 0
+  num_cg_cuts::Int = 0
+  num_gmi_cuts::Int = 0
+  num_cp_domain_pruned::Int = 0
+  num_cp_bound_pruned::Int = 0
+  num_backjumps::Int = 0
+  quick_count::Int = 0
+  cascade_count::Int = 0
+  max_cascade_denom::Int64 = Int64(0)
+
+  # --- Oracle provenance -------------------------------------------------------------------
+  # Which solver supplied the floating-point information behind each certified step. A run is
+  # "oracle-pure" iff all `*_fallback*` counters are zero (see `oracle_pure(::VORCStats)`).
+  num_fallback_lp_solves::Int = 0       # node LPs re-solved by `fallback_optimizer`
+  num_aux_farkas_solves::Int = 0        # auxiliary Farkas LPs solved by the primary oracle
+  num_fallback_farkas_solves::Int = 0   # auxiliary Farkas LPs solved by `fallback_optimizer`
+  num_oracle_inexact::Int = 0           # oracle returned ALMOST_OPTIMAL / limits / numerical status
+  bound_src_oracle::Int = 0             # bound steps rationalized from primary-oracle duals
+  bound_src_exact_face::Int = 0         # bound steps from exact FLINT dual solve on the oracle's active face
+  bound_src_fallback::Int = 0           # bound steps from fallback-oracle duals or primals
+  farkas_src_oracle::Int = 0            # Farkas steps from a ray returned by the primary oracle
+  farkas_src_aux_oracle::Int = 0        # Farkas steps from the auxiliary Farkas LP on the primary oracle
+  farkas_src_fallback::Int = 0          # Farkas steps from fallback-oracle rays
+  farkas_src_exact::Int = 0             # Farkas steps from an exact FLINT solve on the ray support
+
+  # --- Root dual-margin telemetry (unit-margin criterion; only when `root_margin_probe = true`) ---
+  root_probe_done::Bool = false
+  root_lp_status::Symbol = :none
+  root_lp_src::Symbol = :none
+  root_lp_obj::Float64 = NaN
+  root_dual_resid_inf::Float64 = NaN    # ‖c − Σᵢ λ̃ᵢ aᵢ‖∞ of the raw floating-point root duals
+  root_best_lin_bound::Float64 = NaN    # best repaired (unrounded) root bound over the 13 cascade levels
+  root_best_level::Int = 0
+  root_rnd_applicable::Bool = false
+  root_margin::Float64 = NaN            # > 0 (rnd) / >= 0 (no rnd) iff the root duals alone certify z*
+  root_probe_time_s::Float64 = 0.0      # time spent in the probe (subtract from synthesis time)
+  root_probe_enabled::Bool = false
 end
 
-VORCStats() = VORCStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Int64(0))
+"""
+    oracle_pure(stats::VORCStats) -> Bool
+
+`true` iff no floating-point information used during synthesis came from the fallback optimizer,
+i.e. every certified step is derived from the primary LP oracle (or from exact rational algebra
+applied to the primary oracle's output).
+"""
+oracle_pure(s::VORCStats) =
+  s.num_fallback_lp_solves == 0 &&
+  s.num_fallback_farkas_solves == 0 &&
+  s.bound_src_fallback == 0 &&
+  s.farkas_src_fallback == 0
+
+"""
+    SuboptimalWitnessError(obj_claimed, obj_better, x_better)
+
+Thrown by `synthesize_vipr` when the proof search encounters an exact-feasible point whose
+objective strictly improves the claimed optimum `obj_claimed` (both values include `c0`). The
+claimed optimality status is therefore provably false: `x_better` satisfies every constraint with
+zero rational violation and can be audited independently with `audit_primal`.
+"""
+struct SuboptimalWitnessError <: Exception
+  obj_claimed::ExactRational
+  obj_better::ExactRational
+  x_better::Vector{ExactRational}
+end
+
+Base.showerror(io::IO, e::SuboptimalWitnessError) = print(
+  io,
+  "SuboptimalWitnessError: exact-feasible point with objective $(e.obj_better) strictly improves ",
+  "the claimed optimum $(e.obj_claimed)",
+)
+
+const _VORC_TIME_LIMIT_MSG = "VORC time limit reached"
+
+@inline function _vorc_check_deadline(deadline_ns::UInt64, stats, depth::Int = 0)
+  if deadline_ns > UInt64(0) && time_ns() > deadline_ns
+    nodes = stats === nothing ? 0 : stats.num_bnb_nodes
+    error("$(_VORC_TIME_LIMIT_MSG) after $nodes nodes at depth $depth")
+  end
+  return nothing
+end
+
+# Cap the solver time limit of `m` by the remaining synthesis budget (never raising an existing cap).
+function _cap_time_limit!(m::Model, deadline_ns::UInt64)
+  deadline_ns > UInt64(0) || return nothing
+  now_ns = time_ns()
+  rem_s = now_ns >= deadline_ns ? 1.0 : max(1.0, Float64(deadline_ns - now_ns) / 1e9)
+  try
+    prev = time_limit_sec(m)
+    if prev === nothing || !isfinite(prev) || prev <= 0.0 || rem_s < prev
+      set_time_limit_sec(m, rem_s)
+    end
+  catch
+  end
+  return nothing
+end
 
 """
     VORCResult
@@ -365,6 +449,82 @@ function vorc_derive_bound(
   return casc
 end
 
+# Root dual-margin probe (unit-margin criterion). Records, for the first root LP answer only:
+#   * the repaired, unrounded bound z_lin obtained from the raw oracle duals at every cascade level
+#     (keeping the best one), whether `rnd` applies to the objective row, and the signed margin
+#       margin = z_lin − (z* − 1)   if rnd applies   (root certified  ⇔ margin > 0),
+#       margin = z_lin − z*         otherwise        (root certified  ⇔ margin ≥ 0),
+#     stated for minimization (signs mirrored for maximization; all values exclude c0);
+#   * the floating-point dual residual ‖c − Σᵢ λ̃ᵢ aᵢ‖∞.
+# Diagnostic only: nothing is emitted into the certificate; its cost is reported separately.
+function _maybe_root_probe!(
+  orac, # ::_VORCOracle (declared later in this file)
+  stats::VORCStats,
+  st::Symbol,
+  obj_val::Float64,
+  mults::Dict{Int, Float64},
+  bm::Vector{Tuple{Int, Int}},
+  z_lin_star::Union{Nothing, ExactRational},
+)
+  (stats.root_probe_enabled && !stats.root_probe_done) || return nothing
+  t0 = time_ns()
+  stats.root_probe_done = true
+  stats.root_lp_status = st
+  stats.root_lp_src = orac.last_lp_src
+  stats.root_lp_obj = obj_val
+  try
+    (st == :infeasible || z_lin_star === nothing) && return nothing
+    vb = orac.vb
+    em = vb.em
+    n = length(em.c)
+    is_max = em.objsense == :max
+    target_sense = is_max ? 'L' : 'G'
+    obj_terms = Dict{Int, ExactRational}(j => em.c[j] for j = 1:n if !iszero(em.c[j]))
+    isempty(obj_terms) && return nothing
+
+    resid = Float64[Float64(em.c[j]) for j = 1:n]
+    for (idx0, lam) in mults
+      isfinite(lam) || continue
+      for (j, aij) in _get_vipr_con(vb, idx0).coeffs
+        resid[j] -= lam * Float64(aij)
+      end
+    end
+    stats.root_dual_resid_inf = isempty(resid) ? 0.0 : maximum(abs, resid)
+
+    best = nothing
+    for (level, max_d) in enumerate(VORC_CASCADE_DENOMS)
+      _vorc_check_deadline(orac.deadline_ns, stats)
+      rat = Dict{Int, ExactRational}()
+      for (idx0, v) in mults
+        isfinite(v) || continue
+        r = continued_fraction_rational(v, max_d)
+        !iszero(r) && (rat[idx0] = r)
+      end
+      isempty(rat) && continue
+      core = _vorc_derive_lin_core(vb, rat, obj_terms, target_sense, bm)
+      core === nothing && continue
+      (lhs, rhs, _) = core
+      if best === nothing || (is_max ? rhs < best : rhs > best)
+        best = rhs
+        stats.root_best_level = level
+        stats.root_rnd_applicable = _is_obj_rnd_applicable(em, lhs)
+      end
+    end
+    best === nothing && return nothing
+    stats.root_best_lin_bound = Float64(best)
+    one_q = one(ExactRational)
+    margin = if is_max
+      stats.root_rnd_applicable ? (z_lin_star + one_q) - best : z_lin_star - best
+    else
+      stats.root_rnd_applicable ? best - (z_lin_star - one_q) : best - z_lin_star
+    end
+    stats.root_margin = Float64(margin)
+  finally
+    stats.root_probe_time_s += (time_ns() - t0) / 1e9
+  end
+  return nothing
+end
+
 function _vorc_determine_combo_sense(vb::VIPRBuilder, mults::Dict{Int, ExactRational})
   all_nonneg = true
   all_nonpos = true
@@ -435,6 +595,16 @@ mutable struct _VORCOracle
   vars::Vector{VariableRef}
   cref_map::Dict{Int, ConstraintRef} # 0-based VIPR constraint index => explicit LP ConstraintRef
   branch_stack::Vector{Tuple{Int, ConstraintRef}}
+  # Secondary LP optimizer used only when the primary oracle returns no usable answer
+  # (`nothing` = strict mode: never consult another solver).
+  fallback_optimizer::Any
+  deadline_ns::UInt64
+  last_lp_src::Symbol     # :oracle or :fallback — source of the most recent node LP answer
+  last_farkas_src::Symbol # :oracle, :aux_oracle, :fallback — source of the most recent Farkas ray
+  # Primal-only mode: discard the oracle's dual vector on feasible LPs and recover multipliers
+  # exactly (FLINT) from the primal active face instead (Farkas rays are still used on infeasible LPs).
+  primal_only::Bool
+  exact_face_max::Int     # largest active face passed to the exact FLINT dual solve
 end
 
 function _default_vorc_lp_optimizer()
@@ -463,7 +633,14 @@ function _add_explicit_vipr_con!(model::Model, vars::Vector{VariableRef}, con::_
   end
 end
 
-function _VORCOracle(vb::VIPRBuilder, lp_opt_in)
+function _VORCOracle(
+  vb::VIPRBuilder,
+  lp_opt_in;
+  fallback_optimizer = HiGHS.Optimizer,
+  deadline_ns::UInt64 = UInt64(0),
+  primal_only::Bool = false,
+  exact_face_max::Int = 800,
+)
   lp_opt = lp_opt_in === nothing ? _default_vorc_lp_optimizer() : lp_opt_in
   em = vb.em
   n = length(em.c)
@@ -484,7 +661,20 @@ function _VORCOracle(vb::VIPRBuilder, lp_opt_in)
   else
     @objective(m, Min, obj_e)
   end
-  return _VORCOracle(vb, lp_opt, m, vars, cref_map, Tuple{Int, ConstraintRef}[])
+  return _VORCOracle(
+    vb,
+    lp_opt,
+    m,
+    vars,
+    cref_map,
+    Tuple{Int, ConstraintRef}[],
+    fallback_optimizer,
+    deadline_ns,
+    :oracle,
+    :oracle,
+    primal_only,
+    exact_face_max,
+  )
 end
 
 function _oracle_add_permanent_con!(orac::_VORCOracle, idx0::Int)
@@ -509,15 +699,23 @@ function _oracle_pop_branch!(orac::_VORCOracle)
 end
 
 # Auxiliary bounded Farkas LP over active node constraints whenever direct MOI Farkas extraction is unavailable
-function _solve_auxiliary_farkas(orac::_VORCOracle; opt_override = nothing)
+function _solve_auxiliary_farkas(orac::_VORCOracle; opt_override = nothing, stats = nothing)
   vb = orac.vb
   n = length(vb.em.c)
   act_idxs = sort!(collect(keys(orac.cref_map)))
   m_act = length(act_idxs)
 
-  opt_use = opt_override === nothing ? orac.lp_optimizer : opt_override
+  _vorc_check_deadline(orac.deadline_ns, stats)
+  is_fallback = opt_override !== nothing
+  if stats !== nothing
+    is_fallback ? (stats.num_fallback_farkas_solves += 1) : (stats.num_aux_farkas_solves += 1)
+  end
+  orac.last_farkas_src = is_fallback ? :fallback : :aux_oracle
+
+  opt_use = is_fallback ? opt_override : orac.lp_optimizer
   flp = Model(opt_use)
   set_silent(flp)
+  _cap_time_limit!(flp, orac.deadline_ns)
   lam = Vector{VariableRef}(undef, m_act)
   for (p, idx0) in enumerate(act_idxs)
     cs = _get_vipr_con(vb, idx0).sense
@@ -564,8 +762,8 @@ function _solve_auxiliary_farkas(orac::_VORCOracle; opt_override = nothing)
       empty!(out)
     end
   end
-  if isempty(out) && opt_override === nothing && orac.lp_optimizer !== HiGHS.Optimizer
-    return _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer)
+  if isempty(out) && !is_fallback && orac.fallback_optimizer !== nothing
+    return _solve_auxiliary_farkas(orac; opt_override = orac.fallback_optimizer, stats = stats)
   end
   return out
 end
@@ -583,13 +781,22 @@ function _safe_extract_duals(m::Model, cref_map::Dict{Int, ConstraintRef}, negat
   return duals
 end
 
-# Exact-vertex simplex rescue used only if a first-order / GPU oracle stalls or hits NUMERICAL_ERROR
-function _solve_fallback_hi_lp(orac::_VORCOracle, stats::VORCStats)
+# Secondary-solver rescue used only if the primary oracle stalls, hits NUMERICAL_ERROR, or returns an
+# integral-but-uncertifiable point. Every call is counted in `stats.num_fallback_lp_solves`; in strict
+# mode (`orac.fallback_optimizer === nothing`) it is never reached.
+function _solve_fallback_lp(orac::_VORCOracle, stats::VORCStats)
+  orac.fallback_optimizer === nothing && error(
+    "VORC strict oracle mode: the primary LP oracle returned no usable answer and no fallback optimizer is configured",
+  )
   vb = orac.vb
   em = vb.em
   n = length(em.c)
-  m_fb = Model(HiGHS.Optimizer)
+  _vorc_check_deadline(orac.deadline_ns, stats)
+  m_fb = Model(orac.fallback_optimizer)
   set_silent(m_fb)
+  _cap_time_limit!(m_fb, orac.deadline_ns)
+  stats.num_fallback_lp_solves += 1
+  orac.last_lp_src = :fallback
   vars_fb = [@variable(m_fb) for _ = 1:n]
   cref_fb = Dict{Int, ConstraintRef}()
   for idx0 in sort!(collect(keys(orac.cref_map)))
@@ -605,7 +812,10 @@ function _solve_fallback_hi_lp(orac::_VORCOracle, stats::VORCStats)
   t_fb = termination_status(m_fb)
   if t_fb == MOI.INFEASIBLE || t_fb == MOI.INFEASIBLE_OR_UNBOUNDED
     farkas = _safe_extract_duals(m_fb, cref_fb, false)
-    isempty(farkas) && (farkas = _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer))
+    orac.last_farkas_src = :fallback
+    isempty(farkas) && (
+      farkas = _solve_auxiliary_farkas(orac; opt_override = orac.fallback_optimizer, stats = stats)
+    )
     return (:infeasible, 0.0, Float64[], farkas)
   elseif t_fb == MOI.OPTIMAL || t_fb == MOI.LOCALLY_SOLVED
     primals = Float64[value(v) for v in vars_fb]
@@ -639,6 +849,7 @@ function _oracle_solve_lp!(
     end
   end
   stats.num_lp_solves += 1
+  orac.last_lp_src = :oracle
   optimize!(m)
   term = termination_status(m)
   term == MOI.INTERRUPTED && throw(InterruptException())
@@ -658,6 +869,9 @@ function _oracle_solve_lp!(
           false
         end
       )
+    # NB: some MOI wrappers (e.g. cuOpt.jl) report INFEASIBILITY_CERTIFICATE but return the last
+    # dual iterate rather than a verified ray; it is only a hint, checked exactly downstream.
+    orac.last_farkas_src = :oracle
     if has_cert
       farkas = _safe_extract_duals(m, orac.cref_map, false)
     end
@@ -665,12 +879,12 @@ function _oracle_solve_lp!(
       ext_f = _CUSTOM_FARKAS_EXTRACTOR[](m, orac.cref_map)
       ext_f !== nothing && (farkas = ext_f)
     end
-    isempty(farkas) && (farkas = _solve_auxiliary_farkas(orac))
+    isempty(farkas) && (farkas = _solve_auxiliary_farkas(orac; stats = stats))
     return (:infeasible, 0.0, Float64[], farkas)
   elseif term == MOI.OPTIMAL || term == MOI.LOCALLY_SOLVED
     primals = Float64[value(v) for v in orac.vars]
     is_max = orac.vb.em.objsense == :max
-    duals = _safe_extract_duals(m, orac.cref_map, is_max)
+    duals = orac.primal_only ? Dict{Int, Float64}() : _safe_extract_duals(m, orac.cref_map, is_max)
     return (:optimal, objective_value(m), primals, duals)
   elseif term in (
     MOI.ALMOST_OPTIMAL,
@@ -695,19 +909,20 @@ function _oracle_solve_lp!(
       end
       if length(primals) == length(orac.vars) && all(isfinite, primals)
         is_max = orac.vb.em.objsense == :max
-        duals = _safe_extract_duals(m, orac.cref_map, is_max)
+        duals = orac.primal_only ? Dict{Int, Float64}() : _safe_extract_duals(m, orac.cref_map, is_max)
         obj_v = try
           objective_value(m)
         catch
           dot(Float64.(orac.vb.em.c), primals)
         end
+        stats.num_oracle_inexact += 1
         return (:suboptimal, obj_v, primals, duals)
       end
     end
-    if orac.lp_optimizer !== HiGHS.Optimizer
-      return _solve_fallback_hi_lp(orac, stats)
+    if orac.fallback_optimizer !== nothing
+      return _solve_fallback_lp(orac, stats)
     end
-    error("VORC LP oracle returned unexpected status: $term")
+    error("VORC LP oracle returned unexpected status: $term (strict oracle mode, no fallback)")
   else
     error("VORC LP oracle returned unexpected status: $term")
   end
@@ -1326,7 +1541,7 @@ function _exact_flint_bound_fallback(
   catch
     empty!(nb_basis)
   end
-  (1 <= length(nb_basis) <= 800) && push!(cand_sets, sort!(nb_basis))
+  (1 <= length(nb_basis) <= orac.exact_face_max) && push!(cand_sets, sort!(nb_basis))
 
   # Complementary-slackness primal-tight active face for basis-free / PDLP / GPU solvers
   if isempty(cand_sets) && length(primals) == n
@@ -1346,18 +1561,19 @@ function _exact_flint_bound_fallback(
         end
       end
     end
-    (1 <= length(nb_tight) <= 800) && push!(cand_sets, sort!(nb_tight))
+    (1 <= length(nb_tight) <= orac.exact_face_max) && push!(cand_sets, sort!(nb_tight))
   end
 
   nb_d8 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-8]
-  (1 <= length(nb_d8) <= 800) && push!(cand_sets, sort!(nb_d8))
+  (1 <= length(nb_d8) <= orac.exact_face_max) && push!(cand_sets, sort!(nb_d8))
   nb_d12 = Int[idx0 for (idx0, v) in duals if isfinite(v) && abs(v) > 1e-12]
-  (1 <= length(nb_d12) <= 800) && push!(cand_sets, sort!(nb_d12))
+  (1 <= length(nb_d12) <= orac.exact_face_max) && push!(cand_sets, sort!(nb_d12))
 
   target_sense = em.objsense == :max ? 'L' : 'G'
   obj_terms = Dict{Int, ExactRational}(j => em.c[j] for j = 1:n if !iszero(em.c[j]))
 
   for nb_cons in cand_sets
+    _vorc_check_deadline(orac.deadline_ns, nothing)
     I_idx = Int[]
     J_idx = Int[]
     V_ex = ExactRational[]
@@ -1409,25 +1625,48 @@ function _emit_node_farkas!(
   stats::VORCStats,
 )
   vb = orac.vb
+  # Source of the ray handed in by the node LP solve (:oracle, :aux_oracle or :fallback)
+  src0 = orac.last_lp_src == :fallback ? :fallback : orac.last_farkas_src
+  src = src0
   casc = vorc_derive_farkas(vb, farkas; bound_map = bm)
   alt_farkas = nothing
-  if casc === nothing
-    alt_farkas = _solve_auxiliary_farkas(orac)
+  alt_src = src0
+  if casc === nothing && src0 != :aux_oracle
+    alt_farkas = _solve_auxiliary_farkas(orac; stats = stats) # may itself defer to the fallback
+    alt_src = orac.last_farkas_src
     casc = vorc_derive_farkas(vb, alt_farkas; bound_map = bm)
+    src = alt_src
   end
-  if casc === nothing && orac.lp_optimizer !== HiGHS.Optimizer
-    alt_hi = _solve_auxiliary_farkas(orac; opt_override = HiGHS.Optimizer)
-    !isempty(alt_hi) && (alt_farkas = alt_hi)
+  if casc === nothing && orac.fallback_optimizer !== nothing && alt_src != :fallback
+    alt_hi = _solve_auxiliary_farkas(orac; opt_override = orac.fallback_optimizer, stats = stats)
+    if !isempty(alt_hi)
+      alt_farkas = alt_hi
+      alt_src = :fallback
+    end
     casc = vorc_derive_farkas(vb, alt_hi; bound_map = bm)
+    src = :fallback
   end
+  # Exact FLINT solve on the support of a ray: attributed to :exact only if the ray that seeded
+  # the support came from the primary oracle, otherwise to :fallback.
   if casc === nothing
     casc = _exact_flint_farkas_fallback(vb, farkas, bm)
+    src = src0 == :fallback ? :fallback : :exact
   end
   if casc === nothing && alt_farkas !== nothing
     casc = _exact_flint_farkas_fallback(vb, alt_farkas, bm)
+    src = alt_src == :fallback ? :fallback : :exact
   end
   casc === nothing &&
     error("VORC Farkas cascaded rationalization failed across all levels 10^6..10^18")
+  if src == :oracle
+    stats.farkas_src_oracle += 1
+  elseif src == :aux_oracle
+    stats.farkas_src_aux_oracle += 1
+  elseif src == :fallback
+    stats.farkas_src_fallback += 1
+  else
+    stats.farkas_src_exact += 1
+  end
   ((csense, _, _, terms), level, max_d) = casc
   level == 1 ? (stats.quick_count += 1) : (stats.cascade_count += 1)
   stats.max_cascade_denom = max(stats.max_cascade_denom, max_d)
@@ -1461,11 +1700,17 @@ function _try_emit_node_bound!(
     is_int_norm
   end
 
-  if casc === nothing && is_int && orac !== nothing
+  from_fallback = orac !== nothing && orac.last_lp_src == :fallback
+  used_exact_face = false
+  if casc === nothing && orac !== nothing && (is_int || orac.primal_only)
     casc = _exact_flint_bound_fallback(orac, primals, duals, bm, z_lin_star)
+    used_exact_face = casc !== nothing
   end
 
   if casc === nothing
+    # An integral LP point the duals cannot prune may be an exact-feasible point that strictly
+    # improves the claimed optimum: if so, the claimed optimality is provably false.
+    is_int && orac !== nothing && _detect_improving_witness!(orac, primals, z_lin_star)
     if is_int && !allow_integral_unpruned
       error("LP solution is integral at node, but dual bound could not certify z* = $z_lin_star")
     end
@@ -1475,6 +1720,13 @@ function _try_emit_node_bound!(
   ((tsense, _, rhs, terms, rnd_app), level, max_d) = casc
   level == 1 ? (stats.quick_count += 1) : (stats.cascade_count += 1)
   stats.max_cascade_denom = max(stats.max_cascade_denom, max_d)
+  if from_fallback
+    stats.bound_src_fallback += 1
+  elseif used_exact_face
+    stats.bound_src_exact_face += 1
+  else
+    stats.bound_src_oracle += 1
+  end
 
   lin_idx0 = add_lincomb!(vb, tsense, terms; name = "d$(length(vb.derivations))")
   stats.num_lin_steps += 1
@@ -1495,10 +1747,38 @@ function _try_emit_node_bound!(
   if pruned
     return (true, final_idx0)
   end
+  is_int && orac !== nothing && _detect_improving_witness!(orac, primals, z_lin_star)
   if is_int && !allow_integral_unpruned
     error("LP solution is integral with bound $final_rhs, contradicting target z* = $z_lin_star")
   end
   return (false, final_idx0)
+end
+
+# If the (numerically) integral node LP point `primals` can be repaired into an exact-feasible point
+# whose objective strictly beats the target, throw `SuboptimalWitnessError`. Uses only the primary
+# oracle (plus exact rational algebra) and never certifies anything by itself: the returned point
+# is re-audited with `audit_primal` before the error is raised.
+function _detect_improving_witness!(
+  orac::_VORCOracle,
+  primals::Vector{Float64},
+  z_lin_star::ExactRational,
+)
+  em = orac.vb.em
+  length(primals) == length(em.c) || return nothing
+  all(isfinite, primals) || return nothing
+  rep = try
+    rationalize_primal(em, primals; lp_optimizer = orac.lp_optimizer)
+  catch
+    nothing
+  end
+  (rep === nothing || !rep.audit.is_exact_feasible) && return nothing
+  x_new = rep.x_exact
+  au = audit_primal(em, x_new)
+  au.is_exact_feasible || return nothing
+  z_new_lin = au.obj_exact - em.c0
+  better = em.objsense == :max ? (z_new_lin > z_lin_star) : (z_new_lin < z_lin_star)
+  better || return nothing
+  throw(SuboptimalWitnessError(z_lin_star + em.c0, au.obj_exact, x_new))
 end
 
 function _emit_unsplit!(
@@ -1592,18 +1872,19 @@ function _vorc_solve_dfs!(
   end
 
   bm = _eff_to_bound_map(eff)
+  depth == 0 && _maybe_root_probe!(orac, stats, st, obj_val, mults, bm, z_lin_star)
 
   if st == :infeasible
     return _emit_node_farkas!(orac, mults, bm, stats)
   end
 
-  can_fallback_lp = st == :suboptimal || orac.lp_optimizer !== HiGHS.Optimizer
+  can_fallback_lp = orac.fallback_optimizer !== nothing
   if z_lin_star === nothing
     # Infeasibility mode: check for unexpected integral point (re-verify via simplex if approximate oracle stalled)
     if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
        _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
       if can_fallback_lp
-        (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+        (st, obj_val, primals, mults) = _solve_fallback_lp(orac, stats)
         st == :infeasible && return _emit_node_farkas!(orac, mults, bm, stats)
       end
       if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
@@ -1623,12 +1904,12 @@ function _vorc_solve_dfs!(
       allow_integral_unpruned = can_fallback_lp,
     )
     pruned && return pr_idx
-    if st == :suboptimal || (
-         can_fallback_lp &&
+    if can_fallback_lp && (
+         st == :suboptimal || (
          _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
-         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing)
        )
-      (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+      (st, obj_val, primals, mults) = _solve_fallback_lp(orac, stats)
       st == :infeasible && return _emit_node_farkas!(orac, mults, bm, stats)
       (pruned_fb, pr_idx_fb) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
       pruned_fb && return pr_idx_fb
@@ -1841,16 +2122,17 @@ function _bfs_eval_node!(
 
   (st, obj_val, primals, mults) = _oracle_solve_lp!(orac, stats, deadline_ns, depth)
   bm = _eff_to_bound_map(eff)
+  depth == 0 && _maybe_root_probe!(orac, stats, st, obj_val, mults, bm, z_lin_star)
   if st == :infeasible
     return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
   end
 
-  can_fallback_lp = st == :suboptimal || orac.lp_optimizer !== HiGHS.Optimizer
+  can_fallback_lp = orac.fallback_optimizer !== nothing
   if z_lin_star === nothing
     if _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
        _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
       if can_fallback_lp
-        (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+        (st, obj_val, primals, mults) = _solve_fallback_lp(orac, stats)
         st == :infeasible &&
           return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
       end
@@ -1871,12 +2153,12 @@ function _bfs_eval_node!(
       allow_integral_unpruned = can_fallback_lp,
     )
     pruned && return (:pruned, pr_idx, Float64[], 0.0)
-    if st == :suboptimal || (
-         can_fallback_lp &&
+    if can_fallback_lp && (
+         st == :suboptimal || (
          _select_branch_var(primals, em.is_integer, _VORC_INT_TOL) === nothing &&
-         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing
+         _select_branch_var(primals, em.is_integer, _VORC_TIGHT_INT_TOL) === nothing)
        )
-      (st, obj_val, primals, mults) = _solve_fallback_hi_lp(orac, stats)
+      (st, obj_val, primals, mults) = _solve_fallback_lp(orac, stats)
       st == :infeasible &&
         return (:pruned, _emit_node_farkas!(orac, mults, bm, stats), Float64[], 0.0)
       (pruned_fb, pr_idx_fb) = _try_emit_node_bound!(vb, primals, mults, bm, z_lin_star, stats, orac)
@@ -3071,11 +3353,45 @@ function vorc_generate_root_cuts!(
 end
 
 # Helper: solve initial MIP via black-box solver when x_star is not supplied
-function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer; mip_time_limit_sec::Float64 = 0.0)
+"""
+    _solve_initial_mip_oracle(em, mip_optimizer; mip_time_limit_sec = 0.0,
+                              mip_rel_gap = nothing, mip_abs_gap = nothing)
+      -> (status, x, info)
+
+Solve the floating-point MIP with the black-box oracle. `mip_rel_gap` / `mip_abs_gap`, when given,
+are passed as `MOI.RelativeGapTolerance` / `MOI.AbsoluteGapTolerance` (e.g. `0.0` asks the oracle for
+a proven optimum instead of its default ε-optimal stop). `info` is a `NamedTuple` with the oracle's
+`objective_bound` (NaN if unavailable), `objective_value`, and whether each gap setting was accepted.
+"""
+function _solve_initial_mip_oracle(
+  em::ExactModel,
+  mip_optimizer;
+  mip_time_limit_sec::Float64 = 0.0,
+  mip_rel_gap::Union{Nothing, Float64} = nothing,
+  mip_abs_gap::Union{Nothing, Float64} = nothing,
+)
   n = length(em.c)
   mip = Model(mip_optimizer)
   set_silent(mip)
   mip_time_limit_sec > 0.0 && set_time_limit_sec(mip, mip_time_limit_sec)
+  rel_ok = false
+  abs_ok = false
+  if mip_rel_gap !== nothing
+    try
+      set_attribute(mip, MOI.RelativeGapTolerance(), mip_rel_gap)
+      rel_ok = true
+    catch err
+      @warn "MIP oracle rejected MOI.RelativeGapTolerance($mip_rel_gap); using its default" exception = err
+    end
+  end
+  if mip_abs_gap !== nothing
+    try
+      set_attribute(mip, MOI.AbsoluteGapTolerance(), mip_abs_gap)
+      abs_ok = true
+    catch err
+      @warn "MIP oracle rejected MOI.AbsoluteGapTolerance($mip_abs_gap); using its default" exception = err
+    end
+  end
   x = Vector{VariableRef}(undef, n)
   for j = 1:n
     v = @variable(mip)
@@ -3108,12 +3424,29 @@ function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer; mip_time_limit
   optimize!(mip)
 
   term = termination_status(mip)
+  obj_bnd = try
+    Float64(objective_bound(mip))
+  catch
+    NaN
+  end
+  obj_val = try
+    has_values(mip) ? Float64(objective_value(mip)) : NaN
+  catch
+    NaN
+  end
+  info = (
+    objective_bound = obj_bnd,
+    objective_value = obj_val,
+    rel_gap_set = rel_ok,
+    abs_gap_set = abs_ok,
+    termination = term,
+  )
   if term == MOI.INFEASIBLE
-    return (:infeasible, nothing)
+    return (:infeasible, nothing, info)
   elseif (term == MOI.OPTIMAL || term == MOI.LOCALLY_SOLVED) && has_values(mip)
-    return (:optimal, Float64[value(v) for v in x])
+    return (:optimal, Float64[value(v) for v in x], info)
   elseif has_values(mip)
-    return (:suboptimal, Float64[value(v) for v in x])
+    return (:suboptimal, Float64[value(v) for v in x], info)
   else
     error("Initial black-box MIP oracle failed with status: $term")
   end
@@ -3146,6 +3479,28 @@ for `em` from a black-box floating-point solver using Stefan Szeider's CP 2026 `
    13-level cascaded continued-fraction rationalization (`10^6 .. 10^18`) and LHS repair.
 4. Optionally serializes the certificate to `vipr_path` (`.vipr` or `.vipr.gz`) and independently
    verifies every inference step in exact rational arithmetic via `verify_vipr`.
+
+Oracle provenance:
+- `fallback_optimizer` (default `HiGHS.Optimizer`) is consulted only when the primary LP oracle
+  returns no usable answer, an inexact status, or an integral point it cannot certify. Pass
+  `fallback_optimizer = nothing` for *strict* mode, in which every floating-point hint behind the
+  certificate comes from `lp_optimizer`. `oracle_pure(res.stats)` reports whether a run was pure, and
+  the `bound_src_*` / `farkas_src_*` counters in `VORCStats` attribute every emitted step.
+- `root_margin_probe = true` records the unit-margin diagnostics of the first root LP
+  (`root_margin`, `root_best_lin_bound`, `root_dual_resid_inf`, …); its cost is reported in
+  `stats.root_probe_time_s` and should be subtracted from synthesis time.
+- `primal_only = true` discards the oracle's dual vector on feasible node LPs and recovers the
+  multipliers exactly (FLINT) on the primal active face of size at most `exact_face_max`; root cuts
+  are disabled in this mode. Farkas rays are still taken from the oracle on infeasible LPs.
+
+ε-optimality: with `dual_target = t` (objective value including `c0`; `t <= z*` for minimization,
+`t >= z*` for maximization) the proof targets the bound `t` instead of `z*` and the certificate states
+`RTP range [t, z*]` (resp. `[z*, t]`), certifying that the witness is optimal within `|z* − t|`; the
+result status is then `:range_certified`. `mip_rel_gap` / `mip_abs_gap` set the gap tolerances of the
+witness MIP oracle (e.g. `0.0`).
+
+Throws `SuboptimalWitnessError` when the search finds an exact-feasible point strictly better than
+the claimed optimum, proving that the claimed optimality status is false.
 """
 function synthesize_vipr(
   em::ExactModel;
@@ -3168,6 +3523,13 @@ function synthesize_vipr(
   vipr_path::Union{Nothing, AbstractString} = nothing,
   version::AbstractString = "1.1",
   verify::Bool = true,
+  fallback_optimizer = HiGHS.Optimizer,
+  root_margin_probe::Bool = false,
+  primal_only::Bool = false,
+  exact_face_max::Int = 800,
+  dual_target = nothing,
+  mip_rel_gap::Union{Nothing, Float64} = nothing,
+  mip_abs_gap::Union{Nothing, Float64} = nothing,
 )
   search in (:dfs, :bestfs) || throw(ArgumentError("search must be :dfs or :bestfs, got $search"))
   isempty(em.indicators) || throw(
@@ -3185,8 +3547,13 @@ function synthesize_vipr(
     x_cand = if x_star !== nothing
       x_star
     else
-      (st_mip, x_mip) =
-        _solve_initial_mip_oracle(em, mip_optimizer; mip_time_limit_sec = mip_time_limit_sec)
+      (st_mip, x_mip, _) = _solve_initial_mip_oracle(
+        em,
+        mip_optimizer;
+        mip_time_limit_sec = mip_time_limit_sec,
+        mip_rel_gap = mip_rel_gap,
+        mip_abs_gap = mip_abs_gap,
+      )
       if st_mip == :infeasible
         is_infeas = true
         nothing
@@ -3206,8 +3573,9 @@ function synthesize_vipr(
         z_full_star = au_raw.obj_exact
       else
         rat = rationalize_primal(em, x_cand; lp_optimizer = mip_optimizer)
-        if !rat.audit.is_exact_feasible && mip_optimizer !== HiGHS.Optimizer
-          rat = rationalize_primal(em, x_cand; lp_optimizer = HiGHS.Optimizer)
+        if !rat.audit.is_exact_feasible && fallback_optimizer !== nothing &&
+           fallback_optimizer !== mip_optimizer
+          rat = rationalize_primal(em, x_cand; lp_optimizer = fallback_optimizer)
         end
         rat.audit.is_exact_feasible || error(
           "Could not recover exact 0//1 rational primal witness for SOL section (max_viol = $(rat.audit.max_violation))",
@@ -3219,24 +3587,53 @@ function synthesize_vipr(
     end
   end
 
+  # ε-optimality mode: prove the dual bound `dual_target` (a lower bound for :min, an upper bound
+  # for :max, objective incl. c0) instead of z*, and emit `RTP range` between it and the witness.
+  z_dual_full = z_full_star
+  if dual_target !== nothing && !is_infeas
+    z_dual_full = _to_exact_rational(dual_target)
+    ok_side = em.objsense == :max ? (z_dual_full >= z_full_star) : (z_dual_full <= z_full_star)
+    ok_side || throw(
+      ArgumentError(
+        "dual_target $(z_dual_full) must be $(em.objsense == :max ? ">=" : "<=") the witness objective $(z_full_star)",
+      ),
+    )
+    z_lin_star = z_dual_full - em.c0
+  end
+
   vb = VIPRBuilder(em)
   if is_infeas
     set_vipr_infeasible_target!(vb)
   else
-    set_vipr_bound_target!(vb; lb = z_full_star, ub = z_full_star)
+    if em.objsense == :max
+      set_vipr_bound_target!(vb; lb = z_full_star, ub = z_dual_full)
+    else
+      set_vipr_bound_target!(vb; lb = z_dual_full, ub = z_full_star)
+    end
     add_vipr_solution!(vb, "opt_sol", x_cert)
   end
 
   stats = VORCStats()
+  stats.root_probe_enabled = root_margin_probe
   deadline_ns =
     time_limit_sec > 0.0 ? (time_ns() + round(UInt64, time_limit_sec * 1e9)) : UInt64(0)
+  mk_oracle() = _VORCOracle(
+    vb,
+    lp_optimizer;
+    fallback_optimizer = fallback_optimizer,
+    deadline_ns = deadline_ns,
+    primal_only = primal_only,
+    exact_face_max = exact_face_max,
+  )
+  # Root cuts need tableau multipliers (dual information), which primal-only mode forgoes by design
+  primal_only && (cut_rounds = 0)
   eff0 = _init_eff_bounds(vb)
   cp_root = _try_cp_pruning!(vb, eff0, z_lin_star, stats)
   final_idx0 = if cp_root !== nothing
     stats.num_bnb_nodes += 1
     cp_root
   else
-    orac = _VORCOracle(vb, lp_optimizer)
+    orac = mk_oracle()
     root_closed_idx0 = -1
     huge_lp = length(em.c) > 15_000 || length(em.lin_rows) > 15_000
     do_propagate = propagate && !huge_lp
@@ -3248,8 +3645,10 @@ function synthesize_vipr(
     #    whenever `prop_bounds` is empty, eliminating duplicate root LP solves!
     if do_propagate || cut_rounds > 0
       root_lp0 = _oracle_solve_lp!(orac, stats, deadline_ns, 0)
-      (st0, _, prim0, mults0) = root_lp0
+      (st0, obj0, prim0, mults0) = root_lp0
       bm0 = _eff_to_bound_map(eff0)
+      _maybe_root_probe!(orac, stats, st0, obj0, mults0, bm0, z_lin_star)
+      root_from_fallback = orac.last_lp_src == :fallback
       if st0 == :infeasible
         casc_f = vorc_derive_farkas(vb, mults0; bound_map = bm0)
         if casc_f !== nothing
@@ -3257,15 +3656,32 @@ function synthesize_vipr(
           level_f == 1 ? (stats.quick_count += 1) : (stats.cascade_count += 1)
           stats.max_cascade_denom = max(stats.max_cascade_denom, max_df)
           stats.num_lin_steps += 1
+          if root_from_fallback || orac.last_farkas_src == :fallback
+            stats.farkas_src_fallback += 1
+          elseif orac.last_farkas_src == :aux_oracle
+            stats.farkas_src_aux_oracle += 1
+          else
+            stats.farkas_src_oracle += 1
+          end
           stats.num_bnb_nodes += 1
           root_closed_idx0 = add_lincomb!(vb, csense, terms_f; name = "d$(length(vb.derivations))")
         end
       elseif z_lin_star !== nothing
         casc_b = vorc_derive_bound(vb, mults0; bound_map = bm0, pruning_target = z_lin_star)
-        if casc_b === nothing && _select_branch_var(prim0, em.is_integer, _VORC_INT_TOL) === nothing
+        root_exact_face = false
+        if casc_b === nothing &&
+           (orac.primal_only || _select_branch_var(prim0, em.is_integer, _VORC_INT_TOL) === nothing)
           casc_b = _exact_flint_bound_fallback(orac, prim0, mults0, bm0, z_lin_star)
+          root_exact_face = casc_b !== nothing
         end
         if casc_b !== nothing
+          if root_from_fallback
+            stats.bound_src_fallback += 1
+          elseif root_exact_face
+            stats.bound_src_exact_face += 1
+          else
+            stats.bound_src_oracle += 1
+          end
           ((tsense, _, rhs0, terms0, rnd_app0), level_b, max_db) = casc_b
           level_b == 1 ? (stats.quick_count += 1) : (stats.cascade_count += 1)
           stats.max_cascade_denom = max(stats.max_cascade_denom, max_db)
@@ -3296,7 +3712,7 @@ function synthesize_vipr(
         cached_root_lp = nothing
         if length(prop_bounds) > 50
           # Rebuild fresh LP oracle when many bounds tighten (e.g. app1-1) so simplex starts from a clean cold crash basis
-          orac = _VORCOracle(vb, lp_optimizer)
+          orac = mk_oracle()
           for (_, _, der_idx0) in prop_bounds
             _oracle_add_permanent_con!(orac, der_idx0)
           end
@@ -3328,7 +3744,7 @@ function synthesize_vipr(
         # If tentative cuts were added and all discarded on a heavily propagated model (e.g. app1-1),
         # restore a clean cold crash basis so discarded tentative pivots do not trap DFS on a degenerate face.
         if emitted_cuts == 0 && length(prop_bounds) > 50 && stats.num_lp_solves > n_lp_before_cuts + 1
-          orac = _VORCOracle(vb, lp_optimizer)
+          orac = mk_oracle()
           for (_, _, der_idx0) in prop_bounds
             _oracle_add_permanent_con!(orac, der_idx0)
           end
@@ -3382,7 +3798,13 @@ function synthesize_vipr(
     )
   end
 
-  status_sym = is_infeas ? :infeasible_certified : :optimal_certified
+  status_sym = if is_infeas
+    :infeasible_certified
+  elseif z_dual_full != z_full_star
+    :range_certified
+  else
+    :optimal_certified
+  end
   rep_obj = is_infeas ? (em.objsense == :max ? NEG_INF : POS_INF) : z_full_star
   return VORCResult(status_sym, vb, rep_obj, x_cert, final_idx0, stats, ver_rep)
 end
