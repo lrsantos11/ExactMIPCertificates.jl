@@ -387,6 +387,19 @@ function _vorc_default_bound_map(vb::VIPRBuilder)
   return bm
 end
 
+# True iff every objective term is an integer coefficient on an integer variable, so the objective
+# value of any feasible point is integral up to the constant c0 (enables `rnd` on bound rows).
+function _obj_integral(em::ExactModel)
+  any_term = false
+  for j in eachindex(em.c)
+    c = em.c[j]
+    iszero(c) && continue
+    (em.is_integer[j] && denominator(c) == 1) || return false
+    any_term = true
+  end
+  return any_term
+end
+
 function _is_obj_rnd_applicable(em::ExactModel, lhs::Dict{Int, ExactRational})
   for (j, c) in lhs
     iszero(c) && continue
@@ -1329,8 +1342,16 @@ function _reliability_branch_select!(
     n_strong = min(length(unrel), max_probes)
   end
 
-  has_target = !miplib_scale && z_lin_star !== nothing
+  # Certification-aware selection: prefer a candidate one of whose children is already pruned by the
+  # target. Applied in every regime (it used to be disabled on `miplib_scale`, which also captured
+  # small but row-heavy synthetic models such as set cover with conflict rows). For an integral
+  # objective, `rnd` prunes a child as soon as its LP bound exceeds z* - 1, so the threshold moves.
+  has_target = z_lin_star !== nothing
   z_target_f = has_target ? Float64(z_lin_star) : NaN
+  if has_target && _obj_integral(em)
+    z_target_f = em.objsense == :max ? z_target_f + 1.0 : z_target_f - 1.0
+  end
+  prune_tol = 1e-6 * max(1.0, abs(z_target_f))
   best_one_side_prune = (0, 0.0, -1.0)
 
   for i = 1:n_strong
@@ -1385,8 +1406,9 @@ function _reliability_branch_select!(
     up_infeas && return (j, val)
 
     if has_target
-      dn_prunes = em.objsense == :max ? (dn_obj <= z_target_f + 1e-6) : (dn_obj >= z_target_f - 1e-6)
-      up_prunes = em.objsense == :max ? (up_obj <= z_target_f + 1e-6) : (up_obj >= z_target_f - 1e-6)
+      # strict with a margin: a child is counted as pruned only if its LP bound clears the threshold
+      dn_prunes = em.objsense == :max ? (dn_obj < z_target_f - prune_tol) : (dn_obj > z_target_f + prune_tol)
+      up_prunes = em.objsense == :max ? (up_obj < z_target_f - prune_tol) : (up_obj > z_target_f + prune_tol)
       (dn_prunes && up_prunes) && return (j, val)
       if dn_prunes || up_prunes
         other_gain = dn_prunes ? abs(up_obj - parent_obj) : abs(dn_obj - parent_obj)
@@ -1427,9 +1449,14 @@ function _reliability_branch_select!(
     avg_up = 1.0
   end
 
+  # Score ties (typical on dual-degenerate LPs, where probes report ~zero objective gain) are broken
+  # by fractionality min(f, 1-f), never by variable index; if every score is ~zero the pseudocosts
+  # carry no information and the rule reduces to most-fractional branching (the VORC-base rule).
   best_j, best_val = cands[1][1], cands[1][2]
   best_score = -1.0
-  for (j, val, _) in cands
+  best_frac = -1.0
+  max_score = 0.0
+  for (j, val, f) in cands
     fpart = val - floor(val)
     pc = get(pseudocosts, j, nothing)
     psi_dn = (pc !== nothing && pc.down_cnt > 0) ? (pc.down_sum / pc.down_cnt) : avg_dn
@@ -1437,12 +1464,16 @@ function _reliability_branch_select!(
     q_dn = psi_dn * fpart
     q_up = psi_up * (1.0 - fpart)
     sc = (1.0 - _VORC_RELIABILITY_MU) * min(q_dn, q_up) + _VORC_RELIABILITY_MU * max(q_dn, q_up)
-    if sc > best_score
+    max_score = max(max_score, sc)
+    tie_tol = 1e-9 * max(1.0, abs(best_score))
+    if sc > best_score + tie_tol || (abs(sc - best_score) <= tie_tol && f > best_frac)
       best_score = sc
       best_j = j
       best_val = val
+      best_frac = f
     end
   end
+  max_score <= 1e-12 && return _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   return (best_j, best_val)
 end
 

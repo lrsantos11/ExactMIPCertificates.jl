@@ -109,6 +109,48 @@ end
     end
   end
 
+  @testset "Reliability branching: integral-objective detection and row-heavy models" begin
+    @test ExactMIPCertificates._obj_integral(_szeider_example())
+    jm = GenericModel{ExactRational}()
+    @variable(jm, z[1:2], Bin)
+    @variable(jm, w >= 0)
+    @constraint(jm, z[1] + z[2] + w >= 1)
+    @objective(jm, Min, z[1] + z[2] + w)
+    @test !ExactMIPCertificates._obj_integral(ExactModel(jm; name = "mixed_obj"))
+    jm2 = GenericModel{ExactRational}()
+    @variable(jm2, v[1:2], Bin)
+    @constraint(jm2, v[1] + v[2] >= 1)
+    @objective(jm2, Min, (1 // 2) * v[1] + v[2])
+    @test !ExactMIPCertificates._obj_integral(ExactModel(jm2; name = "frac_obj"))
+
+    # Set cover with > 150 conflict rows: exercises the row-heavy regime with strong branching
+    rng = Random.MersenneTwister(7)
+    nI, nS = 12, 24
+    cov = [Set(i for i = 1:nI if rand(rng) < 0.3) for _ = 1:nS]
+    for i = 1:nI
+      any(c -> i in c, cov) || push!(cov[rand(rng, 1:nS)], i)
+    end
+    jm3 = GenericModel{ExactRational}()
+    @variable(jm3, s[1:nS], Bin)
+    for i = 1:nI
+      @constraint(jm3, sum(s[j] for j = 1:nS if i in cov[j]) >= 1)
+    end
+    nconf = 0
+    for j1 = 1:nS, j2 = (j1 + 1):nS
+      if length(intersect(cov[j1], cov[j2])) >= 2 && nconf < 170
+        @constraint(jm3, s[j1] + s[j2] <= 1)
+        nconf += 1
+      end
+    end
+    @objective(jm3, Min, sum(ExactRational(rand(rng, 1:20)) * s[j] for j = 1:nS))
+    em3 = ExactModel(jm3; name = "sc_rowheavy")
+    r_base = synthesize_vipr(em3; fallback_optimizer = nothing)
+    r_sb = synthesize_vipr(em3; fallback_optimizer = nothing, strong_branching = true, propagate = true)
+    @test r_base.verification.is_valid
+    @test r_sb.verification.is_valid
+    @test r_sb.obj_exact == r_base.obj_exact
+  end
+
   @testset "verify_vipr rejects malformed indices explicitly" begin
     hdr = """
     VER 1.1
