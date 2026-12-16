@@ -208,4 +208,74 @@ end
     # Truncated file
     @test !verify_vipr(IOBuffer("VER 1.1\nVAR 1")).is_valid
   end
+
+  @testset "MIP gap reaches the oracle (MOI attribute or solver parameter)" begin
+    em = _szeider_example()
+    st, x, info = ExactMIPCertificates._solve_initial_mip_oracle(em, HiGHS.Optimizer; mip_rel_gap = 0.0)
+    @test st == :optimal
+    @test info.rel_gap_set && info.rel_gap_via === :moi
+    @test info.abs_gap_via === :none && !info.abs_gap_set
+    # COPT.jl rejects MOI.RelativeGapTolerance; its own parameter must be used instead
+    @test ExactMIPCertificates._RAW_GAP_PARAMS["COPT"] == (rel = "RelGap", abs = "AbsGap")
+  end
+
+  @testset "Root probe records why the margin is missing; stats_out survives a throw" begin
+    for em in (_szeider_example(), _small_mdk())
+      for (prop, cuts) in ((false, 0), (true, 0), (true, 2))
+        st = VORCStats()
+        res = synthesize_vipr(em; fallback_optimizer = nothing, root_margin_probe = true,
+                              propagate = prop, cut_rounds = cuts, stats_out = st)
+        @test res.stats === st
+        @test st.root_probe_skip in (:ok, :no_root_lp, :lp_infeasible, :no_witness_bound,
+                                     :empty_objective, :no_cascade_level)
+        @test (st.root_probe_skip === :ok) == isfinite(st.root_margin)
+        st.root_probe_skip === :no_root_lp && @test st.root_lp_status === :none
+      end
+    end
+    st = VORCStats()
+    res = synthesize_vipr(_small_mdk(); fallback_optimizer = nothing)
+    @test res.stats.root_probe_skip === :not_requested
+    # The running example needs 3 nodes; with a limit of 1 the caller still sees the counters and
+    # the root diagnostics of the partial run
+    st = VORCStats()
+    @test_throws ErrorException synthesize_vipr(_szeider_example(); fallback_optimizer = nothing,
+                                                root_margin_probe = true, max_nodes = 1,
+                                                stats_out = st)
+    @test st.num_bnb_nodes >= 1
+    @test st.root_probe_skip in (:ok, :no_cascade_level)
+    @test st.root_lp_status !== :none
+  end
+
+  @testset "Exact projected Farkas repair cancels the residual on unbounded columns" begin
+    # Free x1, x2:  x1 + x2 >= 3  and  q x1 + q x2 <= 2q  with q = 1 + 7e-19, so the exact ray
+    # (1, -1/q) is not representable in Float64 and rounding leaves a residual on free columns.
+    q = ExactRational(big(10)^19 + 7, big(10)^19)
+    jm = GenericModel{ExactRational}()
+    @variable(jm, x[1:2])
+    @constraint(jm, x[1] + x[2] >= 3)
+    @constraint(jm, q * x[1] + q * x[2] <= 2 * q)
+    @objective(jm, Min, x[1])
+    em = ExactModel(jm; name = "proj_farkas")
+    vb = VIPRBuilder(em)
+    i1 = vb.lin_row_to_vipr[(1, 'G')]
+    i2 = vb.lin_row_to_vipr[(2, 'L')]
+    bm = ExactMIPCertificates._vorc_default_bound_map(vb)
+    @test all(b -> b == (-1, -1), bm)
+    ray = Dict{Int, Float64}(i1 => 1.0, i2 => -1.0)
+    casc = ExactMIPCertificates._exact_projected_farkas(vb, ray, bm)
+    @test casc !== nothing
+    ((cs, lhs, rhs, terms), _, _) = casc
+    @test cs == 'G' && isempty(lhs) && rhs > 0
+    # The returned multipliers reproduce 0 >= rhs exactly
+    acc = Dict{Int, ExactRational}()
+    tot = zero(ExactRational)
+    for (idx0, lam) in terms
+      con = ExactMIPCertificates._get_vipr_con(vb, idx0)
+      for (j, a) in con.coeffs
+        acc[j] = get(acc, j, zero(ExactRational)) + lam * a
+      end
+      tot += lam * con.rhs
+    end
+    @test all(iszero, values(acc)) && tot == rhs
+  end
 end

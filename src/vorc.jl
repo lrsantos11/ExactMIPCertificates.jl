@@ -141,6 +141,10 @@ Base.@kwdef mutable struct VORCStats
   root_margin::Float64 = NaN            # > 0 (rnd) / >= 0 (no rnd) iff the root duals alone certify z*
   root_probe_time_s::Float64 = 0.0      # time spent in the probe (subtract from synthesis time)
   root_probe_enabled::Bool = false
+  # Why `root_margin` is NaN, if it is: :not_requested, :no_root_lp (closed by bound propagation, or
+  # stopped before the first root LP), :lp_infeasible, :no_witness_bound, :empty_objective,
+  # :no_cascade_level (no level of the cascade gave a valid bound), or :ok when the margin was computed.
+  root_probe_skip::Symbol = :not_requested
 end
 
 """
@@ -486,14 +490,24 @@ function _maybe_root_probe!(
   stats.root_lp_src = orac.last_lp_src
   stats.root_lp_obj = obj_val
   try
-    (st == :infeasible || z_lin_star === nothing) && return nothing
+    if st == :infeasible
+      stats.root_probe_skip = :lp_infeasible
+      return nothing
+    end
+    if z_lin_star === nothing
+      stats.root_probe_skip = :no_witness_bound
+      return nothing
+    end
     vb = orac.vb
     em = vb.em
     n = length(em.c)
     is_max = em.objsense == :max
     target_sense = is_max ? 'L' : 'G'
     obj_terms = Dict{Int, ExactRational}(j => em.c[j] for j = 1:n if !iszero(em.c[j]))
-    isempty(obj_terms) && return nothing
+    if isempty(obj_terms)
+      stats.root_probe_skip = :empty_objective
+      return nothing
+    end
 
     resid = Float64[Float64(em.c[j]) for j = 1:n]
     for (idx0, lam) in mults
@@ -523,7 +537,10 @@ function _maybe_root_probe!(
         stats.root_rnd_applicable = _is_obj_rnd_applicable(em, lhs)
       end
     end
-    best === nothing && return nothing
+    if best === nothing
+      stats.root_probe_skip = :no_cascade_level
+      return nothing
+    end
     stats.root_best_lin_bound = Float64(best)
     one_q = one(ExactRational)
     margin = if is_max
@@ -532,6 +549,7 @@ function _maybe_root_probe!(
       stats.root_rnd_applicable ? best - (z_lin_star - one_q) : best - z_lin_star
     end
     stats.root_margin = Float64(margin)
+    stats.root_probe_skip = :ok
   finally
     stats.root_probe_time_s += (time_ns() - t0) / 1e9
   end
@@ -1649,6 +1667,78 @@ function _exact_flint_bound_fallback(
   return nothing
 end
 
+"""
+    _exact_projected_farkas(vb, float_farkas, bm; max_support = 2000) -> casc or nothing
+
+Exact repair of a floating-point Farkas ray `float_farkas` by projection. A column `j` whose node
+bound map `bm` lacks a lower or an upper bound cannot absorb a residual of either sign, so the
+exact combination must cancel it. Rounding the ray (continued fractions, as in the cascade) leaves
+tiny exact residuals on such columns, and the greedy elimination of `_vorc_derive_lin_core` can
+cycle between columns that share rows (seen on `tr12-30`). Here, for the rounded multipliers
+`λ` on the support `S`, the correction `δ` solves the exact system `A[S,F]ᵀ δ = −A[S,F]ᵀ λ` over
+the set `F` of such columns, and `λ + δ` goes to `_vorc_derive_lin_core`, which absorbs the
+residuals left on doubly bounded columns with bound rows. Three denominators are tried (10^6,
+10^12, 10^18). Returns the cascade tuple `((sense, lhs, rhs, terms), level, max_denom)`.
+"""
+function _exact_projected_farkas(
+  vb::VIPRBuilder,
+  float_farkas::Dict{Int, Float64},
+  bm::Vector{Tuple{Int, Int}};
+  max_support::Int = 2000,
+)
+  S = sort!(Int[k for (k, v) in float_farkas if isfinite(v) && abs(v) > 1e-12])
+  (2 <= length(S) <= max_support) || return nothing
+  F_set = Set{Int}()
+  for idx0 in S, (j, a) in _get_vipr_con(vb, idx0).coeffs
+    (!iszero(a) && (bm[j][1] < 0 || bm[j][2] < 0)) && push!(F_set, j)
+  end
+  F = sort!(collect(F_set))
+  length(F) <= max_support || return nothing
+  fpos = Dict{Int, Int}(j => t for (t, j) in enumerate(F))
+  I_idx = Int[]
+  J_idx = Int[]
+  V_ex = ExactRational[]
+  for (p, idx0) in enumerate(S), (j, a) in _get_vipr_con(vb, idx0).coeffs
+    t = get(fpos, j, 0)
+    if t > 0 && !iszero(a)
+      push!(I_idx, t)
+      push!(J_idx, p)
+      push!(V_ex, a)
+    end
+  end
+  M = sparse(I_idx, J_idx, V_ex, length(F), length(S))
+  empty_target = Dict{Int, ExactRational}()
+  for level in (1, 7, length(VORC_CASCADE_DENOMS))
+    max_d = VORC_CASCADE_DENOMS[level]
+    lam = ExactRational[continued_fraction_rational(float_farkas[k], max_d) for k in S]
+    if !isempty(F)
+      r = M * lam
+      if !all(iszero, r)
+        (ok, delta) = try
+          solve_exact_rectangular_system(M, -r)
+        catch
+          (false, ExactRational[])
+        end
+        ok || continue
+        lam = lam .+ delta
+      end
+    end
+    cand = Dict{Int, ExactRational}(S[p] => lam[p] for p in eachindex(S) if !iszero(lam[p]))
+    isempty(cand) && continue
+    for c in (cand, Dict{Int, ExactRational}(k => -v for (k, v) in cand))
+      csense = _vorc_determine_combo_sense(vb, c)
+      csense === nothing && continue
+      core = _vorc_derive_lin_core(vb, c, empty_target, csense, bm)
+      core === nothing && continue
+      (lhs, rhs, terms) = core
+      if (csense == 'G' && rhs > 0) || (csense == 'L' && rhs < 0)
+        return ((csense, lhs, rhs, terms), level, Int64(max_d))
+      end
+    end
+  end
+  return nothing
+end
+
 function _emit_node_farkas!(
   orac::_VORCOracle,
   farkas::Dict{Int, Float64},
@@ -1687,8 +1777,24 @@ function _emit_node_farkas!(
     casc = _exact_flint_farkas_fallback(vb, alt_farkas, bm)
     src = alt_src == :fallback ? :fallback : :exact
   end
-  casc === nothing &&
-    error("VORC Farkas cascaded rationalization failed across all levels 10^6..10^18")
+  # Exact projection that cancels the residual on columns lacking a bound (same attribution rule)
+  if casc === nothing
+    casc = _exact_projected_farkas(vb, farkas, bm)
+    src = src0 == :fallback ? :fallback : :exact
+  end
+  if casc === nothing && alt_farkas !== nothing
+    casc = _exact_projected_farkas(vb, alt_farkas, bm)
+    src = alt_src == :fallback ? :fallback : :exact
+  end
+  if casc === nothing
+    nsupp(f) = count(v -> isfinite(v) && abs(v) > 1e-12, values(f))
+    alt_txt = alt_farkas === nothing ? "not solved, the ray was already auxiliary" :
+              "support $(nsupp(alt_farkas))"
+    error(
+      "VORC Farkas cascaded rationalization failed across all levels 10^6..10^18 " *
+      "(ray support $(nsupp(farkas)); auxiliary ray: $alt_txt; exact repairs failed)",
+    )
+  end
   if src == :oracle
     stats.farkas_src_oracle += 1
   elseif src == :aux_oracle
@@ -3383,6 +3489,50 @@ function vorc_generate_root_cuts!(
   return emitted
 end
 
+# Solver parameters equivalent to `MOI.RelativeGapTolerance` / `MOI.AbsoluteGapTolerance`, keyed by
+# `MOI.SolverName`, for wrappers that reject the MOI attributes. COPT.jl does: without this, a requested
+# gap of 0 was silently replaced by COPT's default RelGap of 1e-4.
+const _RAW_GAP_PARAMS = Dict{String, NamedTuple{(:rel, :abs), Tuple{String, String}}}(
+  "COPT" => (rel = "RelGap", abs = "AbsGap"),
+)
+
+"""
+    _set_mip_gap!(mip, kind::Symbol, value) -> Symbol
+
+Set the relative (`kind = :rel`) or absolute (`:abs`) MIP gap of the oracle model `mip`: first as the MOI
+attribute, then, if the wrapper rejects it, as the solver parameter listed in `_RAW_GAP_PARAMS`. Returns
+`:moi` or `:raw` for the route that was applied, or `:none` (with a warning) if the solver keeps its
+default.
+"""
+function _set_mip_gap!(mip, kind::Symbol, value::Float64)
+  attr = kind === :rel ? MOI.RelativeGapTolerance() : MOI.AbsoluteGapTolerance()
+  first_err = nothing
+  try
+    set_attribute(mip, attr, value)
+    return :moi
+  catch err
+    first_err = err
+  end
+  name = try
+    solver_name(mip)
+  catch
+    ""
+  end
+  raw = get(_RAW_GAP_PARAMS, name, nothing)
+  if raw !== nothing
+    pname = kind === :rel ? raw.rel : raw.abs
+    try
+      set_attribute(mip, pname, value)
+      return :raw
+    catch err
+      @warn "MIP oracle $name rejected $attr($value) and its parameter $pname; using its default" exception = err
+      return :none
+    end
+  end
+  @warn "MIP oracle rejected $attr($value); using its default" exception = first_err
+  return :none
+end
+
 # Helper: solve initial MIP via black-box solver when x_star is not supplied
 """
     _solve_initial_mip_oracle(em, mip_optimizer; mip_time_limit_sec = 0.0,
@@ -3391,8 +3541,11 @@ end
 
 Solve the floating-point MIP with the black-box oracle. `mip_rel_gap` / `mip_abs_gap`, when given,
 are passed as `MOI.RelativeGapTolerance` / `MOI.AbsoluteGapTolerance` (e.g. `0.0` asks the oracle for
-a proven optimum instead of its default ε-optimal stop). `info` is a `NamedTuple` with the oracle's
-`objective_bound` (NaN if unavailable), `objective_value`, and whether each gap setting was accepted.
+a proven optimum instead of its default ε-optimal stop). A wrapper that rejects these attributes (e.g.
+`COPT.jl`) gets the solver's own parameter instead, from `_RAW_GAP_PARAMS`. `info` is a `NamedTuple`
+with the oracle's `objective_bound` (NaN if unavailable), `objective_value`, whether each gap setting was
+applied (`rel_gap_set`, `abs_gap_set`), and how (`rel_gap_via`, `abs_gap_via`: `:moi`, `:raw`, or
+`:none`).
 """
 function _solve_initial_mip_oracle(
   em::ExactModel,
@@ -3405,24 +3558,10 @@ function _solve_initial_mip_oracle(
   mip = Model(mip_optimizer)
   set_silent(mip)
   mip_time_limit_sec > 0.0 && set_time_limit_sec(mip, mip_time_limit_sec)
-  rel_ok = false
-  abs_ok = false
-  if mip_rel_gap !== nothing
-    try
-      set_attribute(mip, MOI.RelativeGapTolerance(), mip_rel_gap)
-      rel_ok = true
-    catch err
-      @warn "MIP oracle rejected MOI.RelativeGapTolerance($mip_rel_gap); using its default" exception = err
-    end
-  end
-  if mip_abs_gap !== nothing
-    try
-      set_attribute(mip, MOI.AbsoluteGapTolerance(), mip_abs_gap)
-      abs_ok = true
-    catch err
-      @warn "MIP oracle rejected MOI.AbsoluteGapTolerance($mip_abs_gap); using its default" exception = err
-    end
-  end
+  rel_via = mip_rel_gap === nothing ? :none : _set_mip_gap!(mip, :rel, mip_rel_gap)
+  abs_via = mip_abs_gap === nothing ? :none : _set_mip_gap!(mip, :abs, mip_abs_gap)
+  rel_ok = rel_via !== :none
+  abs_ok = abs_via !== :none
   x = Vector{VariableRef}(undef, n)
   for j = 1:n
     v = @variable(mip)
@@ -3470,6 +3609,8 @@ function _solve_initial_mip_oracle(
     objective_value = obj_val,
     rel_gap_set = rel_ok,
     abs_gap_set = abs_ok,
+    rel_gap_via = rel_via,
+    abs_gap_via = abs_via,
     termination = term,
   )
   if term == MOI.INFEASIBLE
@@ -3519,7 +3660,12 @@ Oracle provenance:
   the `bound_src_*` / `farkas_src_*` counters in `VORCStats` attribute every emitted step.
 - `root_margin_probe = true` records the unit-margin diagnostics of the first root LP
   (`root_margin`, `root_best_lin_bound`, `root_dual_resid_inf`, …); its cost is reported in
-  `stats.root_probe_time_s` and should be subtracted from synthesis time.
+  `stats.root_probe_time_s` and should be subtracted from synthesis time; `stats.root_probe_skip`
+  says why the margin is missing when it is (e.g. `:no_root_lp` when bound propagation closes the
+  root before any LP is solved).
+- `stats_out`, if given, is the `VORCStats` object the run fills in, so that the counters and the
+  root diagnostics remain available to the caller when synthesis throws (time or node limit, failed
+  repair).
 - `primal_only = true` discards the oracle's dual vector on feasible node LPs and recovers the
   multipliers exactly (FLINT) on the primal active face of size at most `exact_face_max`; root cuts
   are disabled in this mode. Farkas rays are still taken from the oracle on infeasible LPs.
@@ -3561,6 +3707,7 @@ function synthesize_vipr(
   dual_target = nothing,
   mip_rel_gap::Union{Nothing, Float64} = nothing,
   mip_abs_gap::Union{Nothing, Float64} = nothing,
+  stats_out::Union{Nothing, VORCStats} = nothing,
 )
   search in (:dfs, :bestfs) || throw(ArgumentError("search must be :dfs or :bestfs, got $search"))
   isempty(em.indicators) || throw(
@@ -3644,8 +3791,9 @@ function synthesize_vipr(
     add_vipr_solution!(vb, "opt_sol", x_cert)
   end
 
-  stats = VORCStats()
+  stats = stats_out === nothing ? VORCStats() : stats_out
   stats.root_probe_enabled = root_margin_probe
+  stats.root_probe_skip = root_margin_probe ? :no_root_lp : :not_requested
   deadline_ns =
     time_limit_sec > 0.0 ? (time_ns() + round(UInt64, time_limit_sec * 1e9)) : UInt64(0)
   mk_oracle() = _VORCOracle(

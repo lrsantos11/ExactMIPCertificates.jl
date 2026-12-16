@@ -580,8 +580,15 @@ function rationalize_primal(
     return (best_ok, best_w, best_bvars)
   end
 
+  # Degeneracy repair: when the exact vertex of the oracle's basis misses feasibility by a hair, shift
+  # the violated bounds and rows of the floating-point LP inward and re-solve, so that the oracle moves
+  # to another basis. The exact vertex always uses the original data, so the shifts only steer the
+  # basis. Margins 1e-8 * 2^(k-1) for k = 1..6 come first; three more, up to 2.56e-5, follow because a
+  # shift below the oracle's feasibility tolerance (1e-6 for COPT and Gurobi) can leave its basis
+  # unchanged, which is what happened on cbs-cta with COPT.
+  _REPAIR_MARGINS = (1e-8, 2e-8, 4e-8, 8e-8, 1.6e-7, 3.2e-7, 2.56e-6, 6.4e-6, 2.56e-5)
   (basis_ok, w_exact, basic_vars) = _extract_exact_basis_vertex()
-  for _rep_it = 1:7
+  for _rep_it = 1:(length(_REPAIR_MARGINS) + 1)
     basis_ok || break
     x_try = copy(x_star)
     for q = 1:nC
@@ -591,10 +598,10 @@ function rationalize_primal(
     if rep_try.is_exact_feasible
       return RationalizeReport(x_try, rep_try, :exact_basis_rationalized, length(basic_vars))
     end
-    (_rep_it == 7 || rep_try.max_violation > ExactRational(1, 100_000)) && break
+    (_rep_it > length(_REPAIR_MARGINS) || rep_try.max_violation > ExactRational(1, 100_000)) && break
 
     nudged = 0
-    margin = 1e-8 * (2.0^(_rep_it - 1))
+    margin = _REPAIR_MARGINS[_rep_it]
     for q = 1:nC
       j = em.cont_vars[q]
       if isfinite(em.lvar[j]) && w_exact[q] < em.lvar[j] && has_lower_bound(w[q])
