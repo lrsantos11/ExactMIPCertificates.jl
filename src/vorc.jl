@@ -99,6 +99,7 @@ Execution and certificate compactness statistics collected during Szeider `VORC`
 """
 Base.@kwdef mutable struct VORCStats
   num_bnb_nodes::Int = 0
+  max_depth::Int = 0       # deepest B&B node visited (recursive DFS: also its recursion depth)
   num_lp_solves::Int = 0
   num_lin_steps::Int = 0
   num_rnd_steps::Int = 0
@@ -1958,6 +1959,27 @@ function _emit_unsplit!(
   end
 end
 
+const _VORC_DFS_STACK_BYTES = 1 << 30  # reserved (virtual) stack; only touched pages are committed
+
+"""
+    _run_with_large_stack(f; stack_bytes = $(1 << 30)) -> f()
+
+Run `f` on a sticky task (same OS thread, so solver handles stay valid) with `stack_bytes` of
+reserved stack and wait for it. The task's exception is rethrown as is, so callers that match on
+its type (`SuboptimalWitnessError`) or message ("VORC time limit reached") keep working.
+"""
+function _run_with_large_stack(f; stack_bytes::Int = _VORC_DFS_STACK_BYTES)
+  t = Task(f, stack_bytes)
+  t.sticky = true
+  schedule(t)
+  try
+    return fetch(t)
+  catch e
+    e isa TaskFailedException && throw(e.task.exception)
+    rethrow()
+  end
+end
+
 # DFS B&B solver with Szeider's assumption-independence backjumping + free DFS pseudocost learning
 function _vorc_solve_dfs!(
   orac::_VORCOracle,
@@ -1978,6 +2000,7 @@ function _vorc_solve_dfs!(
   vb = orac.vb
   em = vb.em
   stats.num_bnb_nodes += 1
+  depth > stats.max_depth && (stats.max_depth = depth)
   if max_nodes > 0 && stats.num_bnb_nodes > max_nodes
     error("VORC node limit ($max_nodes) reached at depth $depth")
   end
@@ -2250,6 +2273,7 @@ function _bfs_eval_node!(
   vb = orac.vb
   em = vb.em
   stats.num_bnb_nodes += 1
+  depth > stats.max_depth && (stats.max_depth = depth)
   if max_nodes > 0 && stats.num_bnb_nodes > max_nodes
     error("VORC node limit ($max_nodes) reached at depth $depth")
   end
@@ -3934,18 +3958,23 @@ function synthesize_vipr(
       if search == :dfs
         eff = _init_eff_bounds(vb)
         pseudocosts = Dict{Int, _PseudocostEntry}()
-        _vorc_solve_dfs!(
-          orac,
-          eff,
-          z_lin_star,
-          0,
-          max_nodes,
-          strong_branching,
-          pseudocosts,
-          stats,
-          deadline_ns;
-          cached_lp = cached_root_lp,
-        )
+        # The DFS is recursive (one frame chain per tree level); deep trees on general-integer
+        # models (glass4 reaches depth > 2000) exhaust the default 8 MB thread stack inside the
+        # oracle's C call. Run it on a task with a large reserved stack.
+        _run_with_large_stack() do
+          _vorc_solve_dfs!(
+            orac,
+            eff,
+            z_lin_star,
+            0,
+            max_nodes,
+            strong_branching,
+            pseudocosts,
+            stats,
+            deadline_ns;
+            cached_lp = cached_root_lp,
+          )
+        end
       else
         _vorc_solve_bestfs!(orac, z_lin_star, max_nodes, strong_branching, stats, deadline_ns)
       end
